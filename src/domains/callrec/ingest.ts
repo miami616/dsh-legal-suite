@@ -8,7 +8,7 @@
  *   3. 统一命名 `YYYY-MM-DD_HHMMSS_方向_号码_时长s_id8.wav`
  *   4. 失败即返回原因，绝不假装成功
  */
-import { spawn } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -115,7 +115,6 @@ function queryCalls(): CallRow[] {
     for (const suf of ['', '-wal', '-shm']) {
       if (existsSync(src + suf)) copyFileSync(src + suf, db + suf)
     }
-    const { spawnSync } = require('node:child_process') as typeof import('node:child_process')
     const r = spawnSync('sqlite3', ['-separator', '|', db,
       'SELECT ZDATE, ZDURATION, ZORIGINATED, ZADDRESS FROM ZCALLRECORD WHERE ZADDRESS IS NOT NULL;'],
     { encoding: 'utf8', timeout: 20000 })

@@ -45,6 +45,14 @@ function writeJson(path: string, value: unknown): void {
   renameSync(tmp, path)
 }
 
+/** 从路径/文件名推断录音类型：会议 / 通话。 */
+export function inferKind(path: string): 'call' | 'meeting' | 'other' {
+  const p = path.toLowerCase()
+  if (/会议|meeting|培训|访谈|座谈|研讨/.test(p)) return 'meeting'
+  if (/通话|电话|call|录音/.test(p)) return 'call'
+  return 'other'
+}
+
 /** 从 wav 头推算时长（秒）；算不出就返回 0。 */
 function wavSeconds(file: string): number {
   try {
@@ -77,7 +85,7 @@ export interface CallRecStore {
   markSync: () => void
 }
 
-export function createCallRecStore(dataDir: string, recordingsDir: string): CallRecStore {
+export function createCallRecStore(dataDir: string, recordingsDir: string, inboxDir = ''): CallRecStore {
   const sessionPath = join(dataDir, 'session.json')
   const indexPath = join(dataDir, 'recordings.json')
   // 转写/纪要跟录音放一起（录音目录在群晖同步盘里，转写也就自动备份到 NAS）
@@ -103,6 +111,19 @@ export function createCallRecStore(dataDir: string, recordingsDir: string): Call
 
   let session = readJson<CallRecSession>(sessionPath, {})
   let index = readJson<CallRecording[]>(indexPath, [])
+  // 自愈：丢弃文件已不存在的幽灵条目、按 id 去重（外部整理/改名后不会残留旧记录）
+  {
+    const byId = new Map<string, CallRecording>()
+    for (const r of index) {
+      if (!r?.file || !existsSync(r.file)) continue
+      const prev = byId.get(r.id)
+      if (prev === undefined || (prev.startTime ?? '') < (r.startTime ?? '')) byId.set(r.id, r)
+    }
+    if (byId.size !== index.length) {
+      index = [...byId.values()]
+      writeJson(indexPath, index)
+    }
+  }
   let meta = readJson<{ lastSyncAt?: string; recordingsDir?: string }>(metaPath, {})
   if (typeof meta.recordingsDir === 'string' && meta.recordingsDir !== '') {
     currentDir = meta.recordingsDir
@@ -159,8 +180,26 @@ export function createCallRecStore(dataDir: string, recordingsDir: string): Call
       return store.rescan()
     },
     rescan() {
+      // 每次扫描前先去重/清扫幽灵条目（多实例共用同一索引时尤其必要）
+      {
+        const byId = new Map<string, CallRecording>()
+        for (const r of index) {
+          if (!r?.file || !existsSync(r.file)) continue
+          const prev = byId.get(r.id)
+          const better = prev === undefined
+            || (prev.callType === '' && r.callType !== '')
+            || (prev.callType === r.callType && (prev.startTime ?? '') < (r.startTime ?? ''))
+          if (better) byId.set(r.id, r)
+        }
+        if (byId.size !== index.length) { index = [...byId.values()]; persistIndex() }
+      }
       const known = new Set<string>(index.map((r) => r.id))
       let added = 0
+      // 老索引补 kind
+      let kindFixed = 0
+      for (const r of index) {
+        if (r.kind === undefined) { r.kind = inferKind(r.file); kindFixed += 1 }
+      }
       // 1) 独立脚本留下的 _index.jsonl
       const legacy = join(currentDir, '_index.jsonl')
       if (existsSync(legacy)) {
@@ -186,6 +225,7 @@ export function createCallRecStore(dataDir: string, recordingsDir: string): Call
               sha256: String(j.sha256 ?? ''),
               fullNumber: typeof j.fullNumber === 'string' ? j.fullNumber : undefined,
               contact: typeof j.contact === 'string' ? j.contact : undefined,
+              kind: inferKind(file),
               createdAt: String(j.received_at ?? new Date().toISOString()),
               asr: 'none',
             })
@@ -193,6 +233,28 @@ export function createCallRecStore(dataDir: string, recordingsDir: string): Call
           } catch { /* 跳过坏行 */ }
         }
       }
+      // 1.5) 收件目录：浏览器/微信下载下来的音频，自动搬进录音目录
+      if (inboxDir !== '' && inboxDir !== currentDir) {
+        try {
+          const cutoff = Date.now() - 3 * 24 * 3600 * 1000
+          for (const ent of readdirSync(inboxDir, { withFileTypes: true })) {
+            if (!ent.isFile()) continue
+            if (!/\.(wav|mp3|m4a|aac|amr|ogg)$/i.test(ent.name)) continue
+            const src = join(inboxDir, ent.name)
+            const st = statSync(src)
+            if (st.mtimeMs < cutoff) continue
+            const d = new Date(st.mtimeMs)
+            const outDir = join(currentDir, d.toISOString().slice(0, 7))
+            mkdirSync(outDir, { recursive: true })
+            let dest = join(outDir, ent.name)
+            let n = 1
+            while (existsSync(dest)) { dest = join(outDir, ent.name.replace(/(\.[^.]+)$/, `_${n}$1`)); n += 1 }
+            renameSync(src, dest)
+            added += 1
+          }
+        } catch { /* 收件目录不可读就跳过 */ }
+      }
+
       // 2) 目录（含 YYYY-MM 子目录）里未被索引覆盖的 wav
       try {
         const walk: string[] = []
@@ -207,7 +269,12 @@ export function createCallRecStore(dataDir: string, recordingsDir: string): Call
         for (const file of walk) {
           const name = file.slice(currentDir.length + 1)
           const id = `local:${name.replace(/\.wav$/i, '').replace(/\//g, '-')}`
-          if (known.has(id) || index.some((r) => r.file === file)) continue
+          // 路径比较要归一化：macOS 上同一路径可能以不同 Unicode 形式出现，
+          // 直接 === 会让同一文件被当成新文件再加一条 local: 记录。
+          const key = (x: string): string => x.normalize('NFC')
+          const dupPath = index.some((r) => key(r.file) === key(file))
+            || index.some((r) => key(r.file).endsWith('/' + key(name)))
+          if (known.has(id) || dupPath) continue
           const st = statSync(file)
           index.push({
             id,
@@ -219,13 +286,14 @@ export function createCallRecStore(dataDir: string, recordingsDir: string): Call
             file,
             size: st.size,
             sha256: createHash('sha256').update(readFileSync(file)).digest('hex'),
+            kind: inferKind(file),
             createdAt: new Date().toISOString(),
             asr: 'none',
           })
           added += 1
         }
       } catch { /* 目录不可读就跳过 */ }
-      if (added > 0) persistIndex()
+      if (added > 0 || kindFixed > 0) persistIndex()
       return added
     },
   }

@@ -58,6 +58,11 @@ export const callrecApi = {
     }),
   cloudAsr: (id: string) =>
     request<{ length: number }>('api/agentlex-callrec/cloud-asr', { method: 'POST', body: JSON.stringify({ id }) }),
+  toggleTodo: (id: string, index: number, done: boolean) =>
+    request<{ todos: Array<{ text: string; done: boolean }> }>('api/agentlex-callrec/todo-toggle', {
+      method: 'POST',
+      body: JSON.stringify({ id, index, done }),
+    }),
   detail: (id: string) => request<CallDetail>(`api/agentlex-callrec/detail?id=${encodeURIComponent(id)}`),
   summary: (id: string) =>
     request<{ running: boolean }>('api/agentlex-callrec/summary', { method: 'POST', body: JSON.stringify({ id }) }),

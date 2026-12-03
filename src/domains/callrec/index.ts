@@ -15,6 +15,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { homedir } from 'node:os'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-settings'
 import type {} from '@deepseek-ai/dsh-host-webserver'
@@ -23,6 +24,7 @@ import type {} from '@deepseek-ai/dsh-tools'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import z from '@deepseek-ai/schemastery'
+import { ingestLink } from './ingest.ts'
 import { createCallRecStore, resolveDataDir, resolveRecordingsDir } from './store/callrec-store.ts'
 import { makeRoutes, type RouteDeps } from './routes.ts'
 import { installSettingsSection } from '../../shared/settings-adapter.ts'
@@ -47,8 +49,8 @@ export interface Config {
   asrLanguage?: string
   /** 回退 whisper CLI 用的模型，默认 large-v3 */
   whisperModel?: string
-  /** 本地云犀采集命令（脚本不进包，只在本机执行）；留空则隐藏「同步」按钮 */
-  syncCommand?: string
+  /** 收件目录：浏览器/微信下载的音频自动搬进录音目录（默认系统下载夹） */
+  inboxDir?: string
   /** 本地云犀转写命令，{id} 会被替换成 callId；留空则隐藏「云犀转写」 */
   asrCommand?: string
   /** 云端 ASR（OpenAI 兼容 /audio/transcriptions），三项齐全才启用 */
@@ -68,12 +70,12 @@ export const Config: z<Config> = z.object({
   recordingsDir: z.string().required(false),
   asrLanguage: z.string().default('zh'),
   whisperModel: z.string().default('large-v3'),
-  syncCommand: z.string().required(false),
   asrCommand: z.string().required(false),
   cloudAsrUrl: z.string().required(false),
   cloudAsrKey: z.string().required(false),
   cloudAsrModel: z.string().required(false),
   asrPrefer: z.union(['local', 'cloud']).default('local'),
+  inboxDir: z.string().required(false),
   summaryProvider: z.string().required(false),
   summaryModel: z.string().required(false),
 })
@@ -126,15 +128,15 @@ export function parseSummaryJson(raw: string): { summary?: string; todos?: strin
   return { summary: text === '' ? undefined : text, todos: [] }
 }
 
-/** 采集命令：settings → meta.json 的 syncCommand（本机自定义，不进包）。 */
-function resolveSyncCommand(configured: string | undefined, dataDir: string): string {
+/** 下载命令：settings → meta.json 的 downloadCommand（本机自定义，不进包）。 {url} 占位。 */
+function resolveDownloadCommand(configured: string | undefined, dataDir: string): string {
   const v = (configured ?? '').trim()
   if (v !== '') return v
   try {
     const p = join(dataDir, 'meta.json')
     if (existsSync(p)) {
       const j = JSON.parse(readFileSync(p, 'utf8')) as Record<string, unknown>
-      return String(j.syncCommand ?? '').trim()
+      return String(j.downloadCommand ?? '').trim()
     }
   } catch { /* ignore */ }
   return ''
@@ -149,6 +151,7 @@ function resolvePrefer(value: Config): 'local' | 'cloud' {
     if (existsSync(p)) {
       const j = JSON.parse(readFileSync(p, 'utf8')) as Record<string, unknown>
       if (j.prefer === 'cloud' || j.prefer === 'local') return j.prefer
+      if (String(j.url ?? '').trim() !== '') return 'cloud'
     }
   } catch { /* ignore */ }
   return 'local'
@@ -194,12 +197,12 @@ function applyInner(ctx: Context, config: Config = {}): void {
     recordingsDir: current().recordingsDir,
     asrLanguage: current().asrLanguage ?? 'zh',
     whisperModel: current().whisperModel ?? 'large-v3',
-    syncCommand: resolveSyncCommand(current().syncCommand, resolveDataDir(current().dataDir)),
     asrCommand: (current().asrCommand ?? '').trim(),
     cloudAsrUrl: current().cloudAsrUrl,
     cloudAsrKey: current().cloudAsrKey,
     cloudAsrModel: current().cloudAsrModel,
     asrPrefer: current().asrPrefer ?? 'local',
+    inboxDir: current().inboxDir,
     summaryProvider: current().summaryProvider,
     summaryModel: current().summaryModel,
   })
@@ -209,8 +212,23 @@ function applyInner(ctx: Context, config: Config = {}): void {
     if (activeSurface !== undefined) { activeSurface.dispose(); activeSurface = undefined }
     const value = resolve()
     if (!value.enabled) return
-    const store = createCallRecStore(resolveDataDir(value.dataDir), resolveRecordingsDir(value.recordingsDir))
+    // 录音目录以 meta.json 里记住的为准（那是唯一的事实来源），
+    // 索引 / 转写 / 元数据全部落在该目录内，不再有第二个存放点。
+    let recDir = resolveRecordingsDir(value.recordingsDir)
+    try {
+      const metaPath = join(resolveDataDir(value.dataDir), 'meta.json')
+      if (existsSync(metaPath)) {
+        const m = JSON.parse(readFileSync(metaPath, 'utf8')) as { recordingsDir?: string }
+        if (typeof m.recordingsDir === 'string' && m.recordingsDir !== '') recDir = m.recordingsDir
+      }
+    } catch { /* 用默认值 */ }
+    const store = createCallRecStore(
+      recDir,   // 索引/元数据/转写与录音同处一个目录
+      recDir,
+      '',  // 收件目录已取消：只认录音目录，不再从下载夹搬文件
+    )
     store.seed()
+    store.rescan()
 
     const speech = ctx.get('speechToText') as SpeechLike | undefined
     const llm = ctx.get('llm') as LlmLike | undefined
@@ -353,12 +371,11 @@ function applyInner(ctx: Context, config: Config = {}): void {
       asrProvider: speech !== undefined ? 'dsh' : 'whisper',
       localAsrName: funasrReady ? 'funasr-sensevoice' : (speech !== undefined ? 'DSH 本地模型' : 'whisper'),
       asrPrefer: resolvePrefer(value),
-      syncCommand: value.syncCommand,
       asrCommand: value.asrCommand,
       cloudAsr: resolveCloudAsr(value),
     }
     const disposeRoutes = makeRoutes(ctx, deps)
-    const disposeTools = registerCallRecTools(ctx, store)
+    const disposeTools = registerCallRecTools(ctx, store, store.recordingsDir)
     const disposePrompt = ctx.systemPrompt.section({
       name: 'plugin:agentlex-callrec',
       order: 172,
@@ -566,7 +583,11 @@ function runWhisper(file: string, language: string, model: string): Promise<stri
 }
 
 /** agent 侧工具：查录音列表 / 读单条录音的逐字稿与纪要。 */
-export function registerCallRecTools(ctx: Context, store: ReturnType<typeof createCallRecStore>): () => void {
+export function registerCallRecTools(
+  ctx: Context,
+  store: ReturnType<typeof createCallRecStore>,
+  recordingsDir?: string,
+): () => void {
   const disposers: Array<() => void> = []
   const renderJson = (_args: unknown, value: unknown): Array<{ type: 'text'; text: string }> => [
     { type: 'text', text: JSON.stringify(value, null, 2) },
@@ -607,6 +628,24 @@ export function registerCallRecTools(ctx: Context, store: ReturnType<typeof crea
   })))
 
   disposers.push(ctx.tools.register(defineTool({
+    name: 'recording_ingest',
+    description: '把云犀一次性下载链接入库：下载 wav → 按 callId 去重 → 用本机通话记录补全号码与方向 → 统一命名 → 写入录音索引。链接只能使用一次，失败会返回明确原因。',
+    parameters: {
+      url: { type: 'string', description: '云犀下载页链接（含 downloadId 与 downloadCode）' },
+    },
+    output: { schema: { type: 'json' }, render: renderJson },
+    async execute(args: { url?: string }): Promise<JsonValue> {
+      const url = String(args?.url ?? '').trim()
+      if (url === '') return { ok: false, error: '缺少 url' }
+      const r = await ingestLink(url, {
+        store,
+        recordingsDir: recordingsDir ?? store.recordingsDir,
+      })
+      return r as unknown as JsonValue
+    },
+  })))
+
+  disposers.push(ctx.tools.register(defineTool({
     name: 'callrec_read',
     description: '读取一条通话录音的逐字稿与本地模型生成的纪要/待办。传 callrec_list 返回的 id。',
     parameters: {
@@ -629,7 +668,7 @@ export function registerCallRecTools(ctx: Context, store: ReturnType<typeof crea
       }
       if (detail.transcript !== undefined) out.transcript = detail.transcript
       if (detail.summary !== undefined) out.summary = detail.summary
-      if (detail.todos !== undefined) out.todos = detail.todos
+      if (detail.todos !== undefined) out.todos = detail.todos.map((t) => ({ text: t.text, done: t.done === true }))
       return out
     },
   })))

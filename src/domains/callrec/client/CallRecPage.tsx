@@ -47,13 +47,32 @@ function AudioBar({ src, duration }: { src: string; duration: number }): React.R
     if (el === null) return
     if (el.paused) { void el.play(); setPlaying(true) } else { el.pause(); setPlaying(false) }
   }
-  const seek = (e: React.MouseEvent<HTMLDivElement>): void => {
+  const [dragging, setDragging] = React.useState(false)
+  const seekTo = (clientX: number, track: HTMLDivElement): void => {
     const el = ref.current
     if (el === null || !Number.isFinite(el.duration) || el.duration <= 0) return
-    const rect = e.currentTarget.getBoundingClientRect()
-    const ratio = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width))
+    const rect = track.getBoundingClientRect()
+    const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width))
     el.currentTime = ratio * el.duration
     setCur(el.currentTime)
+  }
+  const onTrackDown = (e: React.PointerEvent<HTMLDivElement>): void => {
+    const track = e.currentTarget
+    track.setPointerCapture(e.pointerId)
+    setDragging(true)
+    seekTo(e.clientX, track)
+  }
+  const onTrackMove = (e: React.PointerEvent<HTMLDivElement>): void => {
+    if (!dragging) return
+    seekTo(e.clientX, e.currentTarget)
+  }
+  const onTrackUp = (e: React.PointerEvent<HTMLDivElement>): void => {
+    if (!dragging) return
+    setDragging(false)
+    try { e.currentTarget.releasePointerCapture(e.pointerId) } catch { /* noop */ }
+    // 拖完继续播放（原本在播或用户刚按下都续播）
+    const el = ref.current
+    if (el !== null) { void el.play().then(() => setPlaying(true)).catch(() => {}) }
   }
   const pct = dur > 0 ? Math.min(100, (cur / dur) * 100) : 0
   return (
@@ -70,8 +89,27 @@ function AudioBar({ src, duration }: { src: string; duration: number }): React.R
       <button className="cr-play" type="button" onClick={toggle} aria-label={playing ? '暂停' : '播放'}>
         {playing ? '❚❚' : '▶'}
       </button>
-      <div className="cr-track" onClick={seek} role="presentation">
+      <div
+        className={`cr-track${dragging ? ' is-drag' : ''}`}
+        onPointerDown={onTrackDown}
+        onPointerMove={onTrackMove}
+        onPointerUp={onTrackUp}
+        onPointerCancel={onTrackUp}
+        role="slider"
+        aria-label="播放进度"
+        aria-valuemin={0}
+        aria-valuemax={Math.round(dur)}
+        aria-valuenow={Math.round(cur)}
+        tabIndex={0}
+        onKeyDown={(e) => {
+          const el = ref.current
+          if (el === null) return
+          if (e.key === 'ArrowRight') el.currentTime = Math.min(el.duration || dur, el.currentTime + 5)
+          if (e.key === 'ArrowLeft') el.currentTime = Math.max(0, el.currentTime - 5)
+        }}
+      >
         <div className="cr-fill" style={{ width: `${pct}%` }} />
+        <div className="cr-thumb" style={{ left: `${pct}%` }} />
       </div>
       <span className="cr-time">{fmtDuration(cur)} / {fmtDuration(dur)}</span>
     </div>
@@ -83,6 +121,7 @@ export function CallRecPage(): React.ReactElement {
   const [list, setList] = React.useState<CallRecording[]>([])
   const [selected, setSelected] = React.useState('')
   const [detail, setDetail] = React.useState<CallDetail>({ id: '' })
+  const [kindFilter, setKindFilter] = React.useState<'all' | 'call' | 'meeting'>('all')
   const [query, setQuery] = React.useState('')
   const [hits, setHits] = React.useState<Array<{ id: string; field: string; startTime: string; who: string; snippet: string }>>([])
   const [showCfg, setShowCfg] = React.useState(false)
@@ -143,24 +182,14 @@ export function CallRecPage(): React.ReactElement {
     }
   }
 
-  const doLocalSync = async (): Promise<void> => {
-    setError('')
-    setBusy('sync')
-    try {
-      const r = await callrecApi.localSync()
-      await refresh()
-      const tail = (r.log ?? '').trim().split('\n').pop() ?? ''
-      flash(r.added > 0 ? `同步完成，新增 ${r.added} 条${r.queued ? '，已开始识别' : ''}` : `同步完成，没有新录音${tail === '' ? '' : ` · ${tail}`}`)
-      if ((r.queued ?? 0) > 0 && selected !== '') poll(selected)
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
-    } finally { setBusy('') }
-  }
-
   const openCfg = async (): Promise<void> => {
+    setError('')
     try {
       const c = await callrecApi.getConfig()
-      setCfg({ dir: c.recordingsDir, url: c.cloudUrl, model: c.cloudModel, key: '', keyMasked: c.cloudKeyMasked, prefer: c.asrPrefer ?? 'local' })
+      setCfg({
+        dir: c.recordingsDir, url: c.cloudUrl, model: c.cloudModel, key: '',
+        keyMasked: c.cloudKeyMasked, prefer: c.asrPrefer ?? 'local',
+      })
       setShowCfg(true)
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
@@ -170,26 +199,12 @@ export function CallRecPage(): React.ReactElement {
   const saveCfg = async (): Promise<void> => {
     setError('')
     try {
-      await callrecApi.saveConfig({ dir: cfg.dir, url: cfg.url, model: cfg.model, key: cfg.key, prefer: cfg.prefer })
+      await callrecApi.saveConfig({
+        dir: cfg.dir, url: cfg.url, model: cfg.model, key: cfg.key, prefer: cfg.prefer,
+      })
       setShowCfg(false)
       await refresh()
       flash('配置已保存')
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e))
-    }
-  }
-
-  const doSetDir = async (): Promise<void> => {
-    const cur = status?.recordingsDir ?? ''
-    const next = window.prompt('录音目录（wav 所在文件夹，会自动建 _transcripts 子目录）', cur)
-    if (next === null) return
-    const dir = next.trim()
-    if (dir === '' || dir === cur) return
-    setError('')
-    try {
-      const r = await callrecApi.setDir(dir)
-      await refresh()
-      flash(`目录已切换，收录 ${r.total} 条`)
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     }
@@ -260,6 +275,15 @@ export function CallRecPage(): React.ReactElement {
     } finally { setBusy('') }
   }
 
+  const toggleTodo = async (id: string, index: number, done: boolean): Promise<void> => {
+    try {
+      const r = await callrecApi.toggleTodo(id, index, done)
+      setDetail((prev) => ({ ...prev, todos: r.todos }))
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    }
+  }
+
   const doTodosToTask = async (id: string): Promise<void> => {
     setError('')
     setBusy('task')
@@ -271,6 +295,10 @@ export function CallRecPage(): React.ReactElement {
     } finally { setBusy('') }
   }
 
+  const visible = React.useMemo(
+    () => list.filter((r) => kindFilter === 'all' || (r.kind ?? 'other') === kindFilter),
+    [list, kindFilter],
+  )
   const cur = list.find((r) => r.id === selected)
   const asrRunning = detail.asrStatus === 'running'
   const sumRunning = detail.sumStatus === 'running'
@@ -292,18 +320,25 @@ export function CallRecPage(): React.ReactElement {
             }, 250)
           }}
         />
+        <div className="cr-kinds">
+          {([['all', '全部'], ['call', '通话'], ['meeting', '会议']] as const).map(([k, label]) => (
+            <button
+              key={k}
+              className={`cr-kind${kindFilter === k ? ' is-on' : ''}`}
+              onClick={() => setKindFilter(k)}
+              type="button"
+            >
+              {label}
+            </button>
+          ))}
+        </div>
         <span className="cr-stat">
-          本地 <b>{status?.count ?? list.length}</b> 条{pending > 0 ? <> · 待识别 <b>{pending}</b> 条</> : null}
+          本地 <b>{visible.length}</b> 条{pending > 0 ? <> · 待识别 <b>{pending}</b> 条</> : null}
         </span>
         <span className="cr-grow" />
-        <span className="cr-stat" title={status?.recordingsDir}>
-          {status?.asrProvider === 'dsh' ? 'DSH 本地识别' : '本机语音识别'} · {String(status?.recordingsDir ?? '').split('/').pop() ?? '—'}
+        <span className="cr-stat">
+          {status?.asrProvider === 'dsh' ? 'DSH 本地识别' : '本机语音识别'}
         </span>
-        {status?.syncEnabled === true && (
-          <button className="cr-btn primary" disabled={busy === 'sync'} onClick={() => void doLocalSync()}>
-            {busy === 'sync' ? '同步中…' : '同步'}
-          </button>
-        )}
         <button className="cr-btn" onClick={() => void openCfg()}>设置</button>
         <button className="cr-btn" disabled={busy === 'scan'} onClick={() => void doRescan()}>
           {busy === 'scan' ? '扫描中…' : '扫描本地目录'}
@@ -368,7 +403,7 @@ export function CallRecPage(): React.ReactElement {
               采集脚本把 wav 落到目录后，点右上角「扫描本地目录」
             </div>
           )}
-          {query.trim() === '' && list.map((r) => (
+          {query.trim() === '' && visible.map((r) => (
             <div
               key={r.id}
               className={`cr-row${r.id === selected ? ' is-on' : ''}`}
@@ -376,6 +411,7 @@ export function CallRecPage(): React.ReactElement {
             >
               <div className="cr-row-main">
                 <span className="cr-who">{whoOf(r)}</span>
+                {r.kind === 'meeting' && <span className="cr-tag">会议</span>}
                 {r.callType !== '' && <span className="cr-tag">{r.callType}</span>}
                 {r.asr === 'running' && <span className="cr-tag busy">识别中</span>}
                 {r.asr === 'done' && r.hasSummary !== true && <span className="cr-tag ok">已转写</span>}
@@ -424,9 +460,9 @@ export function CallRecPage(): React.ReactElement {
                   >
                     {sumRunning ? '提炼中…' : '重新提炼'}
                   </button>
-                  {(detail.todos ?? []).length > 0 && (
+                  {(detail.todos ?? []).some((t) => t.done !== true) && (
                     <button className="cr-btn" disabled={busy === 'task'} onClick={() => void doTodosToTask(cur.id)}>
-                      待办转任务（{detail.todos?.length ?? 0}）
+                      待办转任务（{(detail.todos ?? []).filter((t) => t.done !== true).length}）
                     </button>
                   )}
                 </div>
@@ -445,9 +481,27 @@ export function CallRecPage(): React.ReactElement {
                 )}
                 {(detail.todos ?? []).length > 0 && (
                   <>
-                    <div className="cr-sec-title">待办</div>
+                    <div className="cr-sec-title">
+                      待办
+                      <span className="cr-src">
+                        {(detail.todos ?? []).filter((t) => t.done === true).length}/{(detail.todos ?? []).length}
+                      </span>
+                    </div>
                     <ul className="cr-todos">
-                      {(detail.todos ?? []).map((t, i) => <li key={i}><span>{t}</span></li>)}
+                      {(detail.todos ?? []).map((t, i) => (
+                        <li key={i} className={t.done === true ? 'is-done' : ''}>
+                          <button
+                            type="button"
+                            className={`cr-check${t.done === true ? ' is-done' : ''}`}
+                            aria-label={t.done === true ? '标记为未完成' : '标记为已完成'}
+                            aria-pressed={t.done === true}
+                            onClick={() => void toggleTodo(cur.id, i, t.done !== true)}
+                          >
+                            {t.done === true ? '✓' : ''}
+                          </button>
+                          <span className="cr-todo-text">{t.text}</span>
+                        </li>
+                      ))}
                     </ul>
                   </>
                 )}

@@ -27,6 +27,8 @@ export interface CallRecording {
   /** 由本机通话记录补全的真实号码与联系人 */
   fullNumber?: string
   contact?: string
+  /** 录音类型：通话 / 会议 / 其它 */
+  kind?: 'call' | 'meeting' | 'other'
   /** 归档时间 */
   createdAt: string
   /** 转写状态 */
@@ -35,6 +37,12 @@ export interface CallRecording {
   hasSummary?: boolean
   /** 待办条数（纪要里提炼出的） */
   todoCount?: number
+}
+
+/** 待办条目（可勾选完成） */
+export interface TodoItem {
+  text: string
+  done?: boolean
 }
 
 /** 一条录音的旁车数据（全部由本地 DSH 生成，不经过云犀）。 */
@@ -49,7 +57,7 @@ export interface CallDetail {
   /** 纪要正文（本地模型提炼） */
   summary?: string
   /** 从纪要里拆出的待办 */
-  todos?: string[]
+  todos?: TodoItem[]
   /** 识别来源标注，如「本地 · funasr」「云端 · qwen-audio-3.1-asr-flash」 */
   asrSource?: string
   /** 纪要所用模型 */
@@ -78,8 +86,6 @@ export interface CallRecStatus {
   recordingsDir: string
   /** 识别通道 */
   asrProvider?: 'dsh' | 'whisper'
-  /** 是否配置了本地采集命令（决定是否显示「同步」） */
-  syncEnabled?: boolean
   /** 是否配置了云犀转写命令（决定是否显示「云犀转写」） */
   asrCloudEnabled?: boolean
   /** 是否配置了云端 ASR API（OpenAI 兼容） */

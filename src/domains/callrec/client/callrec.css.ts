@@ -189,6 +189,22 @@ html[data-color-scheme="dark"] [data-agentlex-callrec-root] {
 }
 [data-agentlex-callrec-root] button.cr-play:hover { filter: brightness(1.06); }
 [data-agentlex-callrec-root] button.cr-play:active { transform: scale(.94); }
+[data-agentlex-callrec-root] .cr-kinds { display: inline-flex; gap: 2px; padding: 2px; border-radius: 8px; background: var(--cr-bg-soft); border: 1px solid var(--cr-border); }
+[data-agentlex-callrec-root] .cr-kind {
+  border: 0; background: transparent; color: var(--cr-fg-muted);
+  font-size: 12px; padding: 4px 12px; border-radius: 6px; cursor: pointer;
+}
+[data-agentlex-callrec-root] .cr-kind.is-on { background: var(--cr-bg); color: var(--cr-fg); box-shadow: 0 1px 2px rgb(0 0 0 / .08); font-weight: 600; }
+
+[data-agentlex-callrec-root] .cr-thumb {
+  position: absolute; top: 50%; width: 12px; height: 12px; margin: -6px 0 0 -6px;
+  border-radius: 50%; background: var(--cr-accent); box-shadow: 0 1px 4px rgb(0 0 0 / .25);
+  opacity: 0; transition: opacity .12s ease; pointer-events: none;
+}
+[data-agentlex-callrec-root] .cr-track:hover .cr-thumb,
+[data-agentlex-callrec-root] .cr-track.is-drag .cr-thumb { opacity: 1; }
+[data-agentlex-callrec-root] .cr-track { touch-action: none; }
+
 [data-agentlex-callrec-root] .cr-track {
   position: relative; flex: 1; height: 4px; border-radius: 2px;
   background: color-mix(in srgb, var(--cr-fg) 12%, transparent);
@@ -256,12 +272,19 @@ html[data-color-scheme="dark"] [data-agentlex-callrec-root] {
   border-bottom: 1px dashed var(--cr-border);
 }
 [data-agentlex-callrec-root] .cr-todos li:last-child { border-bottom: 0; }
-[data-agentlex-callrec-root] .cr-todos li::before {
-  content: "";
-  flex: none;
-  width: 7px; height: 7px; margin-top: 8px;
-  border-radius: 50%;
-  border: 1.5px solid var(--cr-accent);
+[data-agentlex-callrec-root] .cr-check {
+  flex: none; width: 18px; height: 18px; margin-top: 3px; padding: 0;
+  border-radius: 50%; border: 1.5px solid var(--cr-accent);
+  background: transparent; color: #fff; font-size: 11px; line-height: 1;
+  display: flex; align-items: center; justify-content: center;
+  cursor: pointer; transition: background .12s ease, border-color .12s ease, transform .1s ease;
+}
+[data-agentlex-callrec-root] .cr-check:hover { background: var(--cr-accent-soft); }
+[data-agentlex-callrec-root] .cr-check:active { transform: scale(.9); }
+[data-agentlex-callrec-root] .cr-check.is-done { background: var(--cr-accent); border-color: var(--cr-accent); }
+[data-agentlex-callrec-root] .cr-todo-text { flex: 1; min-width: 0; }
+[data-agentlex-callrec-root] .cr-todos li.is-done .cr-todo-text {
+  text-decoration: line-through; color: var(--cr-fg-subtle);
 }
 
 /* ── 设置面板 ── */
@@ -288,6 +311,33 @@ html[data-color-scheme="dark"] [data-agentlex-callrec-root] {
 }
 [data-agentlex-callrec-root] .cr-cfg-grid input:focus { border-color: var(--cr-accent); background: var(--cr-bg); }
 [data-agentlex-callrec-root] .cr-cfg-foot { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
+
+/* ── 移动端（≤820px）── */
+@media (max-width: 820px) {
+  [data-agentlex-callrec-root].cr-page,
+  [data-agentlex-callrec-root] .cr-page { padding: 14px 14px 18px; min-height: 0; }
+  [data-agentlex-callrec-root] .cr-toolbar { flex-wrap: wrap; gap: 8px; padding-bottom: 10px; margin-bottom: 12px; }
+  [data-agentlex-callrec-root] .cr-search { flex: 1 1 100%; height: 38px; font-size: 14px; }
+  [data-agentlex-callrec-root] .cr-kinds { order: 2; }
+  [data-agentlex-callrec-root] .cr-stat { order: 3; font-size: 11.5px; }
+  [data-agentlex-callrec-root] .cr-toolbar button.cr-btn { height: 36px; padding: 0 14px; font-size: 13px; order: 4; }
+  [data-agentlex-callrec-root] .cr-cols { grid-template-columns: 1fr; gap: 10px; }
+  [data-agentlex-callrec-root] .cr-list { height: auto; max-height: 44vh; }
+  [data-agentlex-callrec-root] .cr-detail { padding: 16px 14px 22px; height: auto; }
+  [data-agentlex-callrec-root] .cr-row { padding: 12px 14px; }
+  [data-agentlex-callrec-root] .cr-who { font-size: 15px; }
+  [data-agentlex-callrec-root] .cr-row-sub { font-size: 12.5px; }
+  [data-agentlex-callrec-root] .cr-detail-name { font-size: 18px; }
+  [data-agentlex-callrec-root] .cr-text { font-size: 14px; line-height: 1.9; padding: 12px 14px; }
+  [data-agentlex-callrec-root] .cr-actions { gap: 8px; }
+  [data-agentlex-callrec-root] .cr-actions button.cr-btn { height: 38px; padding: 0 14px; font-size: 13px; }
+  [data-agentlex-callrec-root] button.cr-play { width: 44px; height: 44px; font-size: 15px; }
+  [data-agentlex-callrec-root] .cr-track { height: 6px; }
+  [data-agentlex-callrec-root] .cr-cfg-grid { grid-template-columns: 1fr; gap: 6px 0; }
+  [data-agentlex-callrec-root] .cr-cfg-grid label { margin-top: 8px; }
+  [data-agentlex-callrec-root] .cr-cfg { padding: 14px; }
+  [data-agentlex-callrec-root] .cr-empty { padding: 28px 16px; }
+}
 
 /* ── 空态 / 提示 ── */
 [data-agentlex-callrec-root] .cr-empty {

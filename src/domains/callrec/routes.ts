@@ -32,8 +32,6 @@ export interface RouteDeps {
   taskApi?: (path: string, body: unknown) => Promise<unknown>
   /** 识别通道，仅用于页面展示 */
   asrProvider?: 'dsh' | 'whisper'
-  /** 本地采集命令（云犀脚本不进包，只在本机执行） */
-  syncCommand?: string
   /** 本地云犀转写命令，{id} 占位 */
   asrCommand?: string
   /** 云端 ASR 配置 */
@@ -90,6 +88,16 @@ const CALL_ASR_HINT =
   '请按通话场景转写：正确断句并加标点；保留法律术语、公司名、人名、金额和期限的原文写法，不要意译；' +
   '语气词可保留；听不清的字写「（听不清）」，不要编造。'
 
+/** 待办归一化：兼容历史字符串数组。 */
+function normTodos(raw: unknown): Array<{ text: string; done: boolean }> {
+  if (!Array.isArray(raw)) return []
+  return raw.map((x) => {
+    if (typeof x === 'string') return { text: x, done: false }
+    const o = x as { text?: unknown; done?: unknown }
+    return { text: String(o.text ?? ''), done: o.done === true }
+  }).filter((t) => t.text !== '')
+}
+
 /** 读 wav 时长（秒），失败返回 0。 */
 function wavDurationSeconds(file: string): number {
   try {
@@ -131,8 +139,7 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
   route('/api/agentlex-callrec/status', async (_d, _b, _r, res) => {
     const status: CallRecStatus = {
       logged: false,
-      asrPrefer: deps.asrPrefer ?? 'local',
-      syncEnabled: (deps.syncCommand ?? '').trim() !== '',
+      asrPrefer: currentPrefer(),
       asrCloudEnabled: (deps.asrCommand ?? '').trim() !== '',
       cloudApiEnabled: (deps.cloudAsr?.url ?? '').trim() !== '',
       lastSyncAt: store.lastSyncAt(),
@@ -143,7 +150,11 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
     ok(res, status)
   })
 
-  route('/api/agentlex-callrec/list', async (_d, _b, _r, res) => { ok(res, store.list()) })
+  route('/api/agentlex-callrec/list', async (_d, _b, _r, res) => {
+    // 目录里新落盘的文件（手动收件、外部拷贝）自动收编，不用手点扫描
+    try { store.rescan() } catch { /* 目录不可读时照常返回旧索引 */ }
+    ok(res, store.list())
+  })
 
   /** 全文检索：在逐字稿 / 纪要 / 待办里找，返回命中片段。 */
   route('/api/agentlex-callrec/search', async (d, b, _r, res) => {
@@ -176,30 +187,6 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
     ok(res, { items, total: items.length })
   })
 
-  /**
-   * 触发本地采集脚本（云犀登录/下载逻辑只在本地，不随插件分发），
-   * 跑完再扫目录把新文件收编。脚本自身按 callId 去重，不会重复下载。
-   */
-  route('/api/agentlex-callrec/local-sync', async (_d, _b, _r, res) => {
-    const cmd = (deps.syncCommand ?? '').trim()
-    if (cmd === '') throw new Error('未配置本地采集命令（设置 → 通话录音 → 同步命令）')
-    const out = await new Promise<{ code: number | null; text: string }>((resolve) => {
-      const child = spawn('/bin/zsh', ['-lc', cmd], { stdio: ['ignore', 'pipe', 'pipe'] })
-      let text = ''
-      child.stdout.on('data', (b: Buffer) => { text += b.toString('utf8') })
-      child.stderr.on('data', (b: Buffer) => { text += b.toString('utf8') })
-      const timer = setTimeout(() => { child.kill('SIGKILL') }, 10 * 60 * 1000)
-      child.on('close', (code) => { clearTimeout(timer); resolve({ code, text: text.slice(-4000) }) })
-      child.on('error', (e) => { clearTimeout(timer); resolve({ code: -1, text: e.message }) })
-    })
-    const added = store.rescan()
-    store.markSync()
-    const todo = pending()
-    if (todo.length > 0) void pipeline(todo)
-    ok(res, { code: out.code, added, total: store.list().length, queued: todo.length, log: out.text })
-  })
-
-  /** 是否配了本地采集命令（页面据此决定显不显示按钮）。 */
   route('/api/agentlex-callrec/rescan', async (_d, _b, _r, res) => {
     const added = store.rescan()
     store.markSync()
@@ -222,8 +209,7 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
         cloudModel: String(file.model ?? deps.cloudAsr?.model ?? ''),
         cloudKeyMasked: key === '' ? '' : `${key.slice(0, 4)}••••${key.slice(-4)}`,
         hasCloudKey: key !== '',
-        asrPrefer: deps.asrPrefer ?? 'local',
-        syncCommand: deps.syncCommand ?? '',
+        asrPrefer: currentPrefer(),
       })
       return
     }
@@ -335,8 +321,8 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
         const who = rec.contact ?? rec.fullNumber ?? rec.callerNo ?? ''
         const got = await deps.summarize(detail.transcript ?? '', { who, callType: rec.callType, startTime: rec.startTime })
         store.saveDetail({
-          ...store.detail(id), id, sumStatus: 'done', summary: got.summary, todos: got.todos ?? [], error: '',
-          summarySource: got.model,
+          ...store.detail(id), id, sumStatus: 'done', summary: got.summary,
+          todos: normTodos(got.todos), error: '', summarySource: got.model,
         })
         rec.hasSummary = true
         rec.todoCount = (got.todos ?? []).length
@@ -350,6 +336,33 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
 
   const runSummary = (id: string): void => { void doSummary(id).catch(() => {}) }
 
+  /** 当前首选来源（现读文件，避免写完后读回旧值）。 */
+  const currentPrefer = (): 'local' | 'cloud' => {
+    try {
+      const p2 = join(store.dataDir, 'cloud-asr.json')
+      if (existsSync(p2)) {
+        const j = JSON.parse(readFileSync(p2, 'utf8')) as Record<string, unknown>
+        if (j.prefer === 'local' || j.prefer === 'cloud') return j.prefer
+        if (String(j.url ?? '').trim() !== '') return 'cloud'
+      }
+    } catch { /* ignore */ }
+    return deps.asrPrefer ?? 'local'
+  }
+
+  /** 每次现读首选来源：配置了云端就默认云端，显式 prefer=local 才走本地。 */
+  const cloudPreferred = (): boolean => {
+    try {
+      const p2 = join(store.dataDir, 'cloud-asr.json')
+      if (existsSync(p2)) {
+        const j = JSON.parse(readFileSync(p2, 'utf8')) as Record<string, unknown>
+        if (j.prefer === 'local') return false
+        if (j.prefer === 'cloud') return true
+        return String(j.url ?? '').trim() !== ''
+      }
+    } catch { /* ignore */ }
+    return deps.asrPrefer === 'cloud'
+  }
+
   /** 串行自动流水线：转写 → 提炼。避免多条大音频同时抢 CPU。 */
   let pipelineRunning = false
   const pipeline = async (ids: string[]): Promise<void> => {
@@ -359,7 +372,7 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
       for (const id of ids) {
         try {
           const rec0 = store.get(id)
-          const preferCloud = deps.asrPrefer === 'cloud' && rec0 !== undefined && (deps.cloudAsr?.url ?? '') !== ''
+          const preferCloud = cloudPreferred() && rec0 !== undefined
           if (preferCloud && rec0 !== undefined) {
             try {
               const t = await cloudTranscript(rec0)
@@ -458,10 +471,11 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
       const total = wavDurationSeconds(mono)
       const pieces = Math.max(1, Math.ceil(total / 270))
       const texts: string[] = []
+      let speakerOffset = 0   // 每片独立做说话人聚类，编号会从 1 重来，需累计错开
       for (let i = 0; i < pieces; i += 1) {
         const part = join(tmp, `p${i}.wav`)
         const args = ['-y', '-loglevel', 'error', '-i', mono]
-        if (pieces > 1) args.push('-ss', String(i * 270), '-t', '275')
+        if (pieces > 1) args.push('-ss', String(i * 270), '-t', '270')
         args.push(part)
         if (spawnSync('ffmpeg', args, { timeout: 120000 }).status !== 0) throw new Error('音频切片失败')
         const dataUri = `data:audio/wav;base64,${readFileSync(part).toString('base64')}`
@@ -497,6 +511,7 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
         const raw = await resp.text()
         if (!resp.ok) throw new Error(`云端识别失败 HTTP ${resp.status}：${raw.slice(0, 200)}`)
         let out = ''
+        let maxSpkInPiece = -1
         try {
           const j2 = JSON.parse(raw) as {
             choices?: Array<{ message?: { content?: string } }>
@@ -509,8 +524,10 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
             out = sents.map((x) => {
               const t = String(x.text ?? '').trim()
               const spkRaw = x.speaker_id
-              const who = spkRaw === undefined || spkRaw === null ? '' : `说话人${Number(spkRaw) + 1}：`
-              const bt = Number(x.begin_time ?? 0)
+              const localSpk = spkRaw === undefined || spkRaw === null ? undefined : Number(spkRaw)
+              const who = localSpk === undefined ? '' : `说话人${localSpk + 1 + speakerOffset}：`
+              if (localSpk !== undefined) maxSpkInPiece = Math.max(maxSpkInPiece, localSpk)
+              const bt = Number(x.begin_time ?? 0) + i * 270000  // 分片时间轴要加上偏移
               const mm = String(Math.floor(bt / 60000)).padStart(2, '0')
               const ss = String(Math.floor((bt % 60000) / 1000)).padStart(2, '0')
               return `[${mm}:${ss}] ${who}${t}`
@@ -521,6 +538,7 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
         } catch { out = '' }
         if (out.trim() === '') throw new Error('云端返回空文本')
         texts.push(out.trim())
+        speakerOffset += maxSpkInPiece + 1
       }
       return texts.join('\n')
     } finally {
@@ -540,7 +558,23 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
     ok(res, { length: transcript.length })
   })
 
-  route('/api/agentlex-callrec/detail', async (d, _b, _r, res) => { ok(res, store.detail(String(d.id ?? ''))) })
+  route('/api/agentlex-callrec/detail', async (d, _b, _r, res) => {
+    const det = store.detail(String(d.id ?? ''))
+    ok(res, { ...det, todos: normTodos(det.todos) })
+  })
+
+  /** 勾选/取消一条待办。 */
+  route('/api/agentlex-callrec/todo-toggle', async (d, b, _r, res) => {
+    const id = String(d.id ?? b.id ?? '')
+    const index = Number(d.index ?? b.index ?? -1)
+    const det = store.detail(id)
+    const todos = normTodos(det.todos)
+    if (index < 0 || index >= todos.length) throw new Error('待办不存在')
+    const done = (b.done ?? d.done) === true || (b.done ?? d.done) === 'true'
+    todos[index] = { ...todos[index], done }
+    store.saveDetail({ ...det, id, todos })
+    ok(res, { todos })
+  })
 
   /* ---------------- 待办 → 任务中心 ---------------- */
 
@@ -550,9 +584,10 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
     if (rec === undefined) throw new Error('没有这条录音')
     if (deps.taskApi === undefined) throw new Error('任务中心未接入')
     const detail = store.detail(id)
+    const all = normTodos(detail.todos)
     const items = Array.isArray(b.items)
       ? (b.items as unknown[]).map((x) => String(x)).filter((x) => x.trim() !== '')
-      : (detail.todos ?? [])
+      : all.filter((t) => !t.done).map((t) => t.text)
     if (items.length === 0) throw new Error('没有可转入的待办')
     const who = rec.contact ?? rec.fullNumber ?? rec.callerNo ?? ''
     const note = `通话录音 ${rec.startTime}${who === '' ? '' : ` · ${who}`}`

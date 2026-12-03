@@ -24,6 +24,7 @@ import {
 } from './api.ts'
 import { OPEN_PANEL_EVENT, type SkillsToolsTab } from './summon.ts'
 import { CalculatorsSection } from './CalculatorsSection.tsx'
+import { CallRecPage } from '../../callrec/client/CallRecPage.tsx'
 import type { McpServerEntry, SkillSummary } from '../types.ts'
 import {
   SkillIcon,
@@ -160,6 +161,15 @@ export function SkillsToolsPanel({ initialTab, onClose }: SkillsToolsPanelProps)
         >
           小工具
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'callrec'}
+          className={tab === 'callrec' ? `${css.tab} ${css.tabActive}` : css.tab}
+          onClick={() => setTab('callrec')}
+        >
+          录音识别
+        </button>
       </nav>
 
       {notice !== null && (
@@ -186,6 +196,7 @@ export function SkillsToolsPanel({ initialTab, onClose }: SkillsToolsPanelProps)
           />
         )}
         {tab === 'calc' && <CalculatorsSection />}
+        {tab === 'callrec' && <CallRecPage />}
       </div>
 
       {confirm !== null && (

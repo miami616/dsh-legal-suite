@@ -30,6 +30,7 @@ import * as push from './domains/push/index.ts'
 import * as item from './domains/item/index.ts'
 import * as mootCourt from './domains/moot-court/index.ts'
 import * as redact from './domains/redact/index.ts'
+import * as callrec from './domains/callrec/index.ts'
 
 export const name = 'dsh-legal-suite'
 
@@ -98,6 +99,10 @@ export interface Config {
   taskNonlitigationDir?: string
   // —— 备忘录域 ——
   memoDataDir?: string
+  // —— 通话录音域 ——
+  callrecEnabled?: boolean
+  callrecDataDir?: string
+  callrecRecordingsDir?: string
   // —— 期限推送域 ——
   pushDataDir?: string
   // —— 模拟法庭域 ——
@@ -188,6 +193,9 @@ export const Config: Schemastery<Schemastery.ObjectS<Config>, Config> = z.object
   taskLitigationDir: v(optionalPath()),
   taskNonlitigationDir: v(optionalPath()),
   memoDataDir: v(optionalPath()),
+  callrecEnabled: v(z.boolean().default(true)),
+  callrecDataDir: v(optionalPath()),
+  callrecRecordingsDir: v(optionalPath()),
   pushDataDir: v(optionalPath()),
   // 实验性功能：默认关闭，由用户在「AgentLex 设置 → 功能模块」按需打开。
   mootCourtEnabled: v(z.boolean().default(false)),
@@ -397,6 +405,11 @@ export function apply(ctx: Context, config: Config = {}): void {
   ctx.plugin(skillsTools, {})
   // 备忘录域（随手记/标签/归档 + 会话 # 引用自动补全，host 存储 + 工具）。
   ctx.plugin(memo, { dataDir: live.memoDataDir })
+  ctx.plugin(callrec, {
+    enabled: live.callrecEnabled ?? true,
+    dataDir: live.callrecDataDir,
+    recordingsDir: live.callrecRecordingsDir,
+  })
   // 期限 IM 推送域（关键日期快到期 → dsh-im 主动投递；定时复用 dsh-timer-agent）。
   ctx.plugin(push, { dataDir: live.pushDataDir })
   // 统一事项域（事件+任务统一模型，items.json；诉讼/非诉/任务管理共用）。

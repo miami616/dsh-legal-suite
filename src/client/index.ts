@@ -32,6 +32,7 @@ import { apply as applySkillsTools } from '../domains/skills-tools/client/index.
 import { apply as applyMemo } from '../domains/memo/client/index.tsx'
 import { apply as applyMootCourt } from '../domains/moot-court/client/index.tsx'
 import { apply as applyRedact } from '../domains/redact/client/index.tsx'
+import { apply as applyCallRec } from '../domains/callrec/client/index.tsx'
 
 export const name = 'dsh-legal-suite'
 
@@ -54,4 +55,5 @@ export function apply(ctx: ClientContext): void {
   applyMemo(ctx)
   applyMootCourt(ctx)
   applyRedact(ctx)
+  applyCallRec(ctx)
 }

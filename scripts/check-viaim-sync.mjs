@@ -191,7 +191,7 @@ test('端到端：下载→入库→索引字段→台账→二次跳过', { ski
     assert.ok(existsSync(call.file), '文件应真的落盘')
     assert.ok(existsSync(live.file))
     // 落盘名保留时间前缀与语义
-    assert.match(call.file, /2026-04-13_163500_18678808161\.mp3$/)
+    assert.match(call.file, /2026-04-13_163500_未知_18678808161_2s_[0-9a-f]{8}\.mp3$/)
     assert.ok(call.duration >= 1, '时长应来自音频而不是 0')
 
     // 讯飞的逐字稿必须落进旁车，且状态直接是 done（本地不再识别）

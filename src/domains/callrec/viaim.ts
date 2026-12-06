@@ -516,6 +516,8 @@ export async function syncViaim(
         kind: kindFromViaim(rec),
         source: 'viaim',
         title: rec.title === '' ? undefined : rec.title,
+        // 现场/音视频要落到文件名上，别都叫「会议」
+        label: rec.kind === 'live' ? '现场' : rec.kind === 'media' ? '音视频' : undefined,
       })
       if (ingested.ok !== true) {
         report.failed += 1

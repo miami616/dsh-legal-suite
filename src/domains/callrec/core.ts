@@ -266,6 +266,67 @@ export function buildRecordingName(meta: NameMeta): string {
   return `${stamp}_${clock}_${dir}_${num}_${dur}s_${tail}.${ext}`
 }
 
+/**
+ * 讯飞（以及不少录音设备）自动生成的「标题」，本身不携带任何信息：
+ *   「现场录音」「现场录音_01」「12-06 16-57」「12月03日 12时38分」「2026-12-06 16:57」
+ * 这类标题落进文件名只会让文件名变长、变乱，一律换成类型名。
+ */
+const GENERIC_TITLE_RES: RegExp[] = [
+  /^现场录音(_\d+)?$/,
+  /^通话录音(_\d+)?$/,
+  /^音视频录音(_\d+)?$/,
+  /^\d{2}-\d{2}\s+\d{2}[-:]\d{2}$/,
+  /^\d{2}月\d{2}日\s*\d{2}时\d{2}分(_\d+)?$/,
+  /^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(:\d{2})?$/,
+  /^\d{8}_\d{6}$/,
+]
+
+export function isGenericTitle(title: string): boolean {
+  const t = String(title ?? '').trim()
+  if (t === '') return true
+  return GENERIC_TITLE_RES.some((re) => re.test(t))
+}
+
+/** 录音类型 → 文件名里的类型字。 */
+export function kindLabel(kind?: string): string {
+  if (kind === 'meeting') return '会议'
+  if (kind === 'call') return '通话'
+  return '录音'
+}
+
+export interface MeetingNameMeta {
+  start: Date
+  /** 原始标题：有语义就用它，无意义（现场录音 / 12-06 16-57 之类）就换成类型名 */
+  title: string
+  /** 录音类型，决定标题无意义时用「会议 / 通话 / 录音」中的哪个 */
+  kind?: string
+  /** 显式标签（现场 / 音视频 等），优先于 kind 推导 */
+  label?: string
+  duration: number
+  id8: string
+  ext?: string
+}
+
+/**
+ * 会议/现场/音视频类录音的唯一命名规则：
+ *   `YYYY-MM-DD_HHMMSS_<标签>_<时长>s_<id8>.<ext>`
+ *
+ * 与通话命名（方向+号码）结构一致，只是把「方向+号码」换成「标签」。
+ * 文件名必须自带时长与 id8：时长便于扫一眼，id8 是去重与回填的锚点，
+ * 缺了它一旦重名就只能靠猜。
+ */
+export function buildMeetingName(meta: MeetingNameMeta): string {
+  const stamp = formatDate(meta.start)
+  const clock = `${pad2(meta.start.getHours())}${pad2(meta.start.getMinutes())}${pad2(meta.start.getSeconds())}`
+  const raw = String(meta.title ?? '').trim()
+  const fallback = (meta.label ?? '').trim() || kindLabel(meta.kind)
+  const label = (isGenericTitle(raw) ? fallback : raw).replace(/[\\/:*?"<>|]/g, '-').slice(0, 60)
+  const dur = Math.max(0, Math.round(meta.duration))
+  const tail = (meta.id8 || '').toLowerCase() || '00000000'
+  const ext = (meta.ext ?? 'mp3').replace(/^\./, '')
+  return `${stamp}_${clock}_${label}_${dur}s_${tail}.${ext}`
+}
+
 export interface ParsedName {
   date: string
   clock: string

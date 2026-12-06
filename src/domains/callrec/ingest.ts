@@ -11,10 +11,10 @@
  */
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, extname, join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import {
-  buildRecordingName, channelFolder, dateFromName, formatDateTime, idTail, isCallId, matchCallLog,
+  buildMeetingName, buildRecordingName, channelFolder, dateFromName, formatDateTime, idTail, isCallId, matchCallLog,
   monthDir, normalizeNumber, parseRecordingName, parseWavBuffer, readAudioMeta, isAudioFile, timeFromCallId,
   type CallLogRow, type Direction,
 } from './core.ts'
@@ -63,6 +63,8 @@ export interface IngestFileOptions {
   source?: 'yunxi' | 'viaim' | 'icloud' | 'auday' | 'local'
   /** 显示用标题（写索引，不改文件名） */
   title?: string
+  /** 会议类录音的文件名标签（现场 / 音视频）；缺省按 kind 推导 */
+  label?: string
 }
 
 /* ─────────────────── 本机通话记录（CallHistoryDB） ─────────────────── */
@@ -168,16 +170,29 @@ function placeAndIndex(
   // 按渠道再分一层：一个库里可能同时有运营商录音、耳机、语音备忘录，混在月份目录里分不清
   const destDir = join(deps.recordingsDir, channelFolder(source), monthDir(start))
   ensureDir(destDir)
-  const keepName = input.sourceFile !== undefined && !/\.wav$/i.test(input.sourceFile)
-  let dest = join(destDir, buildRecordingName({ start, direction, number, duration, id8: idTail(id) }))
-  if (keepName) {
-    // 会议录音等原文有语义（「清算组会议1204.m4a」），保留原名，不套通话命名
-    const base = basename(input.sourceFile!)
-    dest = join(destDir, base)
-    if (existsSync(dest) && pathKey(dest) !== pathKey(input.sourceFile!)) {
-      dest = join(destDir, base.replace(/(\.[^.]+)$/, `_${idTail(id)}$1`))
-    }
-  }
+  // 命名只走一条规则：有对方号码就是通话命名，没有就是会议命名。
+  // 不再「非 wav 就原样保留原名」——那会让讯飞自动生成的「现场录音」「12-06 16-57」
+  // 直接变成文件名，既没有时长也没有 id8，重名时只能靠猜。
+  const ext = (extname(input.sourceFile ?? '') || '.wav').replace(/^\./, '').toLowerCase()
+  // 耳机录音的号码常直接写在标题里（「18678808161」）；只认纯数字串，
+  // 像「12-06 16-57」这种带分隔符的自动标题不能当号码。
+  const titleRaw = String(input.options?.title ?? '').trim()
+  const numFromTitle = /^\+?\d{5,15}$/.test(titleRaw) ? normalizeNumber(titleRaw) : ''
+  const effectiveNumber = normalizeNumber(number) !== '' ? number : numFromTitle
+  const hasNumber = effectiveNumber !== ''
+  // wav 一律走通话命名（未知/未知 也是有效信息）；非 wav 只有拿到号码才当通话，否则当会议
+  const callStyle = /\.wav$/i.test(input.sourceFile ?? '') || hasNumber
+  const dest = join(destDir, callStyle
+    ? buildRecordingName({ start, direction, number: effectiveNumber, duration, id8: idTail(id), ext })
+    : buildMeetingName({
+        start,
+        title: input.options?.title ?? '',
+        kind: input.options?.kind,
+        label: input.options?.label,
+        duration,
+        id8: idTail(id),
+        ext,
+      }))
 
   if (input.bytes !== undefined) {
     // 幂等：同名同大小不重复写盘

@@ -48,6 +48,103 @@ html[data-color-scheme="dark"] [data-agentlex-callrec-root] {
   --cr-shadow: 0 1px 2px rgb(0 0 0 / .3);
 }
 
+/* ── 独立面板外壳（「我的录音」不再嵌在技能与工具里）── */
+[data-agentlex-callrec-view] {
+  position: absolute;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  background: var(--dsw-alias-bg-layer-1, #ffffff);
+  color: var(--dsw-alias-label-primary, #1b1b1f);
+
+  /* 面板壳不在 [data-agentlex-callrec-root] 内，变量要在这里再定义一份 */
+  --cr-accent: var(--alx-accent, var(--accent, #3b6ef6));
+  --cr-accent-soft: color-mix(in srgb, var(--cr-accent) 10%, transparent);
+  --cr-bg: var(--dsw-alias-bg-layer-1, #ffffff);
+  --cr-bg-soft: var(--paper-inset, #f7f7f9);
+  --cr-fg: var(--dsw-alias-label-primary, #1b1b1f);
+  --cr-fg-muted: var(--dsw-alias-label-secondary, #5f6068);
+  --cr-fg-subtle: var(--dsw-alias-label-tertiary, #8e8f98);
+  --cr-border: var(--dsw-alias-border-l2, #e9e9ee);
+  --cr-ok: #16794a;
+  --cr-danger: #c62828;
+  --cr-radius: 12px;
+  --cr-shadow: 0 1px 2px rgb(16 24 40 / .04);
+  --cr-gap: 16px;
+}
+html[data-color-scheme="dark"] [data-agentlex-callrec-view] {
+  --cr-bg: #1e1e22;
+  --cr-bg-soft: #26262b;
+  --cr-fg: #f1f1f4;
+  --cr-fg-muted: #a8a8b0;
+  --cr-fg-subtle: #7d7d88;
+  --cr-border: #33333b;
+}
+[data-agentlex-callrec-view] .cr-view-bar {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 48px;
+  padding: 0 20px;
+  border-bottom: 1px solid var(--cr-border);
+}
+[data-agentlex-callrec-view] .cr-view-title {
+  font-size: 14px;
+  font-weight: 650;
+  letter-spacing: -.01em;
+  color: var(--cr-fg);
+}
+[data-agentlex-callrec-view] .cr-view-close {
+  height: 30px;
+  padding: 0 12px;
+  font-size: 12.5px;
+  border: 1px solid var(--cr-border);
+  border-radius: 8px;
+  background: var(--cr-bg);
+  color: var(--cr-fg-muted);
+  cursor: pointer;
+  transition: background .15s ease, color .15s ease;
+}
+[data-agentlex-callrec-view] .cr-view-close:hover { background: var(--cr-bg-soft); color: var(--cr-fg); }
+[data-agentlex-callrec-view] .cr-view-body {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+/* ── 边栏入口行（排在「技能与工具」正下方）── */
+[data-agentlex-callrec-entry] {
+  display: grid;
+  grid-template-columns: 18px minmax(0, 1fr);
+  align-items: center;
+  column-gap: 6px;
+  width: calc(100% - 12px);
+  min-height: 30px;
+  margin: 1px 6px 2px;
+  padding: 0 6px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary, #5f6068);
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  cursor: pointer;
+  transition: background .15s ease, color .15s ease;
+}
+[data-agentlex-callrec-entry]:hover {
+  background: var(--paper-inset, #f2f2f5);
+  color: var(--dsw-alias-label-primary, #1b1b1f);
+}
+[data-agentlex-callrec-entry] .cr-entry-icon { display: inline-flex; align-items: center; justify-content: center; }
+[data-agentlex-callrec-entry] .cr-entry-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html[data-agentlex-callrec-active] [data-agentlex-callrec-entry] {
+  background: color-mix(in srgb, var(--accent, #3b6ef6) 12%, transparent);
+  color: var(--accent, #3b6ef6);
+}
+
 /* ── 页面容器：.cr-page 自身就带 data 属性，必须用「同元素」选择器，
       否则 [data-...] .cr-page 只匹配后代，根节点的 padding 永远不生效。 ── */
 [data-agentlex-callrec-root].cr-page,
@@ -488,6 +585,22 @@ html[data-color-scheme="dark"] [data-agentlex-callrec-root] {
 [data-agentlex-callrec-root] .cr-cfg-foot { display: flex; align-items: center; gap: 8px; margin-top: 14px; }
 
 /* ── 移动端（≤820px）── */
+/* 返回按钮只在窄屏出现 */
+[data-agentlex-callrec-root] .cr-back {
+  display: none;
+  align-self: flex-start;
+  height: 34px;
+  padding: 0 12px;
+  margin-bottom: 4px;
+  border: 1px solid var(--cr-border);
+  border-radius: 8px;
+  background: var(--cr-bg);
+  color: var(--cr-fg-muted);
+  font-size: 13px;
+  cursor: pointer;
+}
+[data-agentlex-callrec-root] .cr-back:active { background: var(--cr-bg-soft); }
+
 @media (max-width: 820px) {
   [data-agentlex-callrec-root].cr-page,
   [data-agentlex-callrec-root] .cr-page { padding: 14px 14px 18px; min-height: 0; }
@@ -555,4 +668,23 @@ html[data-color-scheme="dark"] [data-agentlex-callrec-root] {
   color: var(--cr-danger);
   font-size: 12.5px;
 }
+
+/* ── 窄屏：列表与详情互斥，不能并排也不能上下堆 ── */
+@media (max-width: 820px) {
+  [data-agentlex-callrec-root] .cr-back { display: inline-flex; align-items: center; }
+  [data-agentlex-callrec-root].cr-page.has-detail .cr-list { display: none; }
+  [data-agentlex-callrec-root].cr-page:not(.has-detail) .cr-detail { display: none; }
+  [data-agentlex-callrec-root] .cr-cols { gap: 0; }
+  [data-agentlex-callrec-root] .cr-list,
+  [data-agentlex-callrec-root] .cr-detail { border-radius: 10px; }
+  [data-agentlex-callrec-root] .cr-row { padding: 13px 14px 14px; }
+  [data-agentlex-callrec-root] .cr-who { font-size: 14.5px; }
+  [data-agentlex-callrec-root] .cr-row-sub { font-size: 12px; }
+  [data-agentlex-callrec-root] .cr-group-head { padding: 10px 14px 8px; font-size: 11.5px; }
+  [data-agentlex-callrec-root] .cr-detail { padding: 14px 14px 22px; }
+  [data-agentlex-callrec-root] .cr-detail-name { font-size: 16px; }
+  [data-agentlex-callrec-root] .cr-actions button.cr-btn { height: 38px; }
+  [data-agentlex-callrec-view] .cr-view-bar { padding: 0 14px; height: 46px; }
+}
+
 `

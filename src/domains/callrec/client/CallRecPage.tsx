@@ -501,7 +501,7 @@ export function CallRecPage(): React.ReactElement {
   const repairReady = typeof status?.missing === 'number'
 
   return (
-    <div className="cr-page" data-agentlex-callrec-root="1">
+    <div className={`cr-page${cur !== undefined ? ' has-detail' : ''}`} data-agentlex-callrec-root="1">
       <div className="cr-toolbar">
         <div className="cr-toolbar-top">
           <input
@@ -711,6 +711,7 @@ export function CallRecPage(): React.ReactElement {
             : (
               <>
                 <div className="cr-detail-head">
+                  <button className="cr-back" type="button" onClick={() => setSelected('')}>← 返回列表</button>
                   <div className="cr-detail-title">
                     <span className={`cr-kind-tag${cur.kind === 'meeting' ? ' is-meeting' : ''}`}>{cur.kind === 'meeting' ? '会议' : '电话'}</span>
                     <span className="cr-detail-name">{whoOf(cur)}</span>

@@ -306,7 +306,21 @@ export function createCallRecStore(dataDir: string, recordingsDir: string, inbox
   migrateLegacy()
   let index: CallRecording[] = readIndex()
 
-  const persistIndex = (): void => { writeJson(indexPathOf(currentDir), index) }
+  /**
+   * 幂等写索引：内容没变就不落盘。
+   *
+   * 录音库常常放在云同步目录里（Synology Drive / iCloud 等），这些客户端按 mtime/inode
+   * 判断改动。启动时 reconcile 即使一条都没改，旧实现也会整份重写一遍，云端就当成新版本
+   * 反复上传 200KB+ 的索引——用户看到的就是「每次启动群晖疯狂同步」。
+   */
+  const persistIndex = (): void => {
+    const path = indexPathOf(currentDir)
+    const next = JSON.stringify(index, null, 2)
+    try {
+      if (existsSync(path) && readFileSync(path, 'utf8') === next) return
+    } catch { /* 读不到就照常写 */ }
+    writeJson(path, index)
+  }
 
   const detailPathOf = (dir: string, id: string): string => join(transcriptsDirOf(dir), `${id}.json`)
 

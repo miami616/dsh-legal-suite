@@ -190,7 +190,7 @@ test('入库：本地 wav 按 callId 时间 + 通话记录命名，重复导入�
   assert.equal(first.number, '10010')
   assert.equal(first.duration, 308)
   assert.equal(first.startTime, '2026-12-03 17:32:26')
-  assert.equal(first.file, join(recDir, '2026-12', REC_NAME))
+  assert.equal(first.file, join(recDir, '云犀', '2026-12', REC_NAME))
   assert.equal(existsSync(first.file), true)
   assert.equal(existsSync(down1), false, '导入后源文件应被移走，不留副本')
 
@@ -245,7 +245,7 @@ test('入库：传云犀链接时下载并按 callId 命名，重复入库不重
   assert.equal(first.matchStatus, 'matched')
   assert.equal(first.callType, '呼出')
   assert.equal(first.number, '10010')
-  assert.equal(first.file, join(recDir, '2026-12', REC_NAME))
+  assert.equal(first.file, join(recDir, '云犀', '2026-12', REC_NAME))
   assert.equal(existsSync(first.file), true)
 
   const second = await ingestLink(link, deps)
@@ -297,7 +297,7 @@ test('体检：文件被外部改名后按文件名找回路径', () => {
   const file = putWav(recDir, REC_NAME, 308)
   writeFileSync(join(recDir, 'recordings.json'), JSON.stringify([{
     id: CALL_ID, startTime: '2026-12-03 17:32:26', callType: '呼出', callerNo: '10010', calledNo: '',
-    duration: 308, file: join(recDir, '2026-12', 'old-name.wav'), size: 0, sha256: '',
+    duration: 308, file: join(recDir, '云犀', '2026-12', 'old-name.wav'), size: 0, sha256: '',
     createdAt: '2026-12-03T00:00:00.000Z', asr: 'none',
   }]))
   const store = createCallRecStore(dataDir, recDir)
@@ -348,7 +348,7 @@ test('维护：_orphans 里的文件能按 id8 认回 callId 并恢复原位，�
   assert.equal(store.get(CALL_ID).contact, '李妍', 'repair 不能把已有联系人清空')
   assert.equal(done.recovered, 1)
   assert.equal(done.renamed, 1)
-  const restored = join(recDir, '2026-12', REC_NAME)
+  const restored = join(recDir, '云犀', '2026-12', REC_NAME)
   assert.equal(existsSync(restored), true)
   assert.equal(existsSync(join(orphanDir, REC_NAME)), false)
   assert.equal(store.get(CALL_ID).file, restored)
@@ -376,7 +376,8 @@ test('维护：同一份录音重复落盘时，第二份进 _duplicates，不�
   const report = repairLibrary(store, recDir, { callLog: () => TALK })
   assert.ok(report.duplicates >= 1, `duplicates=${report.duplicates}`)
   assert.equal(existsSync(join(recDir, '_duplicates')), true)
-  assert.equal(existsSync(first), true, '原有文件不能被覆盖/删除')
+  // 归位后文件会进渠道目录（云犀/2026-12），原位置不再保留
+  assert.equal(existsSync(join(recDir, '云犀', '2026-12', REC_NAME)), true, '原有文件不能被覆盖/删除')
 })
 
 test('真实库形态：索引与文件同名不同路径时不会产生 local: 重复条目', () => {

@@ -203,6 +203,27 @@ export function monthDir(d: Date): string {
   return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}`
 }
 
+/**
+ * 渠道 → 录音库里的子文件夹名。
+ *
+ * 一个库同时装多个来源（运营商云录音、耳机、语音备忘录、录音设备），
+ * 混在同一个月份目录里根本分不清谁是谁，所以按渠道再分一层。
+ * 新增渠道时**只加这里**，入库与「修复命名与归位」共用同一份映射。
+ */
+export const CHANNEL_FOLDER: Record<string, string> = {
+  yunxi: '云犀',
+  viaim: '耳机',
+  icloud: '语音备忘录',
+  auday: 'Auday',
+  local: '其他',
+}
+
+/** 拿不到来源时归到「其他」，绝不把文件丢在库根上。 */
+export function channelFolder(source?: string): string {
+  const key = String(source ?? '').trim()
+  return CHANNEL_FOLDER[key] ?? CHANNEL_FOLDER.local!
+}
+
 /* ───────────────────────── 号码 ───────────────────────── */
 
 /** 只保留数字；13 位且 86 开头的去掉国家码。 */

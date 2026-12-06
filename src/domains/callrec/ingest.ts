@@ -14,7 +14,7 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 import {
-  buildRecordingName, dateFromName, formatDateTime, idTail, isCallId, matchCallLog,
+  buildRecordingName, channelFolder, dateFromName, formatDateTime, idTail, isCallId, matchCallLog,
   monthDir, normalizeNumber, parseRecordingName, parseWavBuffer, readAudioMeta, isAudioFile, timeFromCallId,
   type CallLogRow, type Direction,
 } from './core.ts'
@@ -164,7 +164,9 @@ function placeAndIndex(
   const contact = hit?.row.contact || existing?.contact || ''
   const start = new Date(hit !== undefined ? hit.row.ts : base.getTime())
 
-  const destDir = join(deps.recordingsDir, monthDir(start))
+  const source = input.options?.source ?? existing?.source ?? (isCallId(id) ? 'yunxi' : 'local')
+  // 按渠道再分一层：一个库里可能同时有运营商录音、耳机、语音备忘录，混在月份目录里分不清
+  const destDir = join(deps.recordingsDir, channelFolder(source), monthDir(start))
   ensureDir(destDir)
   const keepName = input.sourceFile !== undefined && !/\.wav$/i.test(input.sourceFile)
   let dest = join(destDir, buildRecordingName({ start, direction, number, duration, id8: idTail(id) }))
@@ -221,7 +223,7 @@ function placeAndIndex(
     caseName: existing?.caseName,
     matchStatus: hit === undefined ? 'unmatched' : 'matched',
     matchDelta: hit?.deltaSec,
-    source: input.options?.source ?? existing?.source ?? (isCallId(id) ? 'yunxi' : 'local'),
+    source,
   }
   deps.store.upsert(rec)
 
@@ -453,7 +455,8 @@ export function repairLibrary(store: CallRecStore, recordingsDir: string, deps: 
     }
 
     const start = new Date(ts)
-    const destDir = join(recordingsDir, monthDir(start))
+    const destSource = rec?.source ?? (isCallId(id) ? 'yunxi' : 'local')
+    const destDir = join(recordingsDir, channelFolder(destSource), monthDir(start))
     const dest = join(destDir, buildRecordingName({ start, direction, number, duration, id8: idTail(id) }))
 
     // 目标名已被本次处理占用 → 内容重复

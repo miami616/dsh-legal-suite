@@ -2,6 +2,7 @@
  * callrec-api.ts — 通话录音域浏览器端 REST 客户端（纯本地）。
  */
 import type { CallRecStatus, CallRecording, CallDetail } from '../store/types.ts'
+import type { CallRecSearchHit } from '../search.ts'
 
 export interface ApiEnvelope<T = unknown> {
   success: boolean
@@ -32,9 +33,10 @@ export const callrecApi = {
       body: JSON.stringify(body),
     }),
   status: () => request<CallRecStatus>('api/agentlex-callrec/status'),
-  search: (q: string) =>
-    request<{ items: Array<{ id: string; field: string; startTime: string; who: string; snippet: string }>; total: number }>(
+  search: (q: string, signal?: AbortSignal) =>
+    request<{ items: CallRecSearchHit[]; total: number }>(
       `api/agentlex-callrec/search?q=${encodeURIComponent(q)}`,
+      { signal },
     ),
   list: () => request<CallRecording[]>('api/agentlex-callrec/list'),
   rescan: () => request<{ added: number; total: number; queued: number }>('api/agentlex-callrec/rescan', { method: 'POST', body: '{}' }),

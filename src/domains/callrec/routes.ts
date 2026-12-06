@@ -20,6 +20,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { ApiResponse, CallDetail, CallRecStatus, CallRecording } from './store/types.ts'
 import { buildRecordingName, formatDateTime, idTail, monthDir, type Direction } from './core.ts'
+import { searchCallRecordings } from './search.ts'
 import type { CallRecStore } from './store/callrec-store.ts'
 import { resolveViaimCli, sendViaimLoginSms, syncViaim, verifyViaimLoginCode, viaimAvailability, type ViaimKind } from './viaim.ts'
 
@@ -179,34 +180,10 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
     ok(res, store.list())
   })
 
-  /** 全文检索：在逐字稿 / 纪要 / 待办里找，返回命中片段。 */
+  /** 统一检索：联系人、号码、名称、备注、案件、逐字稿、纪要与待办。 */
   route('/api/agentlex-callrec/search', async (d, b, _r, res) => {
     const q = String(d.q ?? b.q ?? '').trim()
-    if (q === '') { ok(res, { items: [], total: 0 }); return }
-    const needle = q.toLowerCase()
-    const items: Array<Record<string, unknown>> = []
-    for (const rec of store.list()) {
-      const det = store.detail(rec.id)
-      const fields: Array<[string, string]> = [
-        ['逐字稿', String(det.transcript ?? '')],
-        ['纪要', String(det.summary ?? '')],
-        ['待办', (det.todos ?? []).join('\n')],
-      ]
-      for (const [label, text] of fields) {
-        const i = text.toLowerCase().indexOf(needle)
-        if (i < 0) continue
-        const from = Math.max(0, i - 40)
-        items.push({
-          id: rec.id,
-          field: label,
-          startTime: rec.startTime,
-          who: rec.contact ?? rec.fullNumber ?? rec.callerNo ?? '',
-          snippet: `${from > 0 ? '…' : ''}${text.slice(from, i + 80)}…`,
-        })
-        break
-      }
-      if (items.length >= 60) break
-    }
+    const items = searchCallRecordings(store.list(), (id) => store.detail(id), q)
     ok(res, { items, total: items.length })
   })
 
@@ -382,8 +359,9 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
     store.saveDetail({ ...store.detail(id), id, asrStatus: 'running' })
     rec.asr = 'running'
     store.upsert(rec)
-    const input = asrInput(rec.file)
+    let input: ReturnType<typeof asrInput> | undefined
     try {
+      input = asrInput(rec.file)
       const text = await deps.transcribe(input.path, 'zh')
       store.saveDetail({
         ...store.detail(id), id, asrStatus: 'done', transcript: text, error: '',
@@ -396,7 +374,7 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
       rec.asr = 'failed'
       store.upsert(rec)
       throw e
-    } finally { input.cleanup(); inflight.delete(key) }
+    } finally { input?.cleanup(); inflight.delete(key) }
   }
 
   const runAsr = (id: string): void => { void doAsr(id).catch(() => {}) }
@@ -439,6 +417,14 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
 
   const runSummary = (id: string): void => { void doSummary(id).catch(() => {}) }
 
+  route('/api/agentlex-callrec/summary', async (d, b, _r, res) => {
+    const id = String(d.id ?? b.id ?? '')
+    if (store.get(id) === undefined) throw new Error('没有这条录音')
+    if ((store.detail(id).transcript ?? '').trim() === '') throw new Error('请先完成逐字稿转写')
+    if (!inflight.has(`sum:${id}`)) runSummary(id)
+    ok(res, { running: true })
+  })
+
   /** 当前首选来源（现读文件，避免写完后读回旧值）。 */
   const currentPrefer = (): 'local' | 'cloud' => {
     try {
@@ -469,7 +455,7 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
   /** 收集需要自动处理的录音：没转写、或转写完但还没纪要；文件缺失的跳过。 */
   const pending = (): string[] => store.list()
     .filter((r) => {
-      if (r.missing === true) return false
+      if (r.missing === true || r.deleted === true) return false
       const d = store.detail(r.id)
       if (d.asrStatus === 'running' || d.sumStatus === 'running') return false
       if ((d.transcript ?? '').trim() === '') return true
@@ -638,6 +624,11 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
       rec.asr = 'done'
       store.upsert(rec)
       ok(res, { length: transcript.length })
+    } catch (cause) {
+      store.saveDetail({ ...store.detail(id), id, asrStatus: 'failed', error: cause instanceof Error ? cause.message : String(cause) })
+      rec.asr = 'failed'
+      store.upsert(rec)
+      throw cause
     } finally {
       inflight.delete(`cloud:${id}`)
     }

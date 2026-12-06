@@ -1,0 +1,132 @@
+import React from 'react'
+import { AlertCircle, LoaderCircle, Pause, Play, RotateCcw, RotateCw } from 'lucide-react'
+import { formatDuration } from './callrec-utils.ts'
+
+interface AudioPlayerProps {
+  src: string
+  duration: number
+  disabled?: boolean
+}
+
+/** 单一音频元素驱动所有状态；播放失败、缓冲与系统暂停都会如实反馈。 */
+export function AudioPlayer({ src, duration, disabled = false }: AudioPlayerProps): React.ReactElement {
+  const audioRef = React.useRef<HTMLAudioElement | null>(null)
+  const [playing, setPlaying] = React.useState(false)
+  const [loading, setLoading] = React.useState(true)
+  const [current, setCurrent] = React.useState(0)
+  const [actualDuration, setActualDuration] = React.useState(duration || 0)
+  const [rate, setRate] = React.useState('1')
+  const [error, setError] = React.useState('')
+
+  React.useEffect(() => {
+    setPlaying(false)
+    setCurrent(0)
+    setActualDuration(duration || 0)
+    setError('')
+    setLoading(!disabled)
+  }, [src, duration, disabled])
+
+  const syncDuration = (audio: HTMLAudioElement): void => {
+    if (Number.isFinite(audio.duration) && audio.duration > 0) setActualDuration(audio.duration)
+  }
+
+  const toggle = async (): Promise<void> => {
+    const audio = audioRef.current
+    if (audio === null || disabled) return
+    setError('')
+    if (!audio.paused) {
+      audio.pause()
+      return
+    }
+    try {
+      await audio.play()
+    } catch {
+      setError('音频未能播放，请检查文件是否仍可访问。')
+    }
+  }
+
+  const seekBy = (offset: number): void => {
+    const audio = audioRef.current
+    if (audio === null || disabled) return
+    const end = Number.isFinite(audio.duration) ? audio.duration : actualDuration
+    audio.currentTime = Math.min(Math.max(0, audio.currentTime + offset), Math.max(0, end))
+    setCurrent(audio.currentTime)
+  }
+
+  const progress = actualDuration > 0 ? Math.min(100, Math.max(0, current / actualDuration * 100)) : 0
+  const rangeStyle = { '--cr-progress': `${progress}%` } as React.CSSProperties
+
+  return (
+    <div className={`cr-player${disabled ? ' is-disabled' : ''}`}>
+      <audio
+        ref={audioRef}
+        className="cr-audio"
+        preload="metadata"
+        src={disabled ? undefined : src}
+        onLoadedMetadata={(event) => { syncDuration(event.currentTarget); setLoading(false) }}
+        onDurationChange={(event) => syncDuration(event.currentTarget)}
+        onTimeUpdate={(event) => setCurrent(event.currentTarget.currentTime)}
+        onPlay={() => setPlaying(true)}
+        onPause={() => setPlaying(false)}
+        onEnded={() => setPlaying(false)}
+        onWaiting={() => setLoading(true)}
+        onCanPlay={() => setLoading(false)}
+        onError={() => { if (!disabled) { setLoading(false); setError('音频加载失败，文件可能已移动或格式不受支持。') } }}
+      />
+
+      <div className="cr-player-controls">
+        <button type="button" className="cr-icon-button cr-skip" onClick={() => seekBy(-15)} disabled={disabled || loading} aria-label="后退 15 秒">
+          <RotateCcw size={18} /><span>15</span>
+        </button>
+        <button type="button" className="cr-play-button" onClick={() => void toggle()} disabled={disabled} aria-label={playing ? '暂停录音' : '播放录音'}>
+          {loading && !playing ? <LoaderCircle className="cr-spin" size={21} /> : playing ? <Pause size={21} fill="currentColor" /> : <Play size={21} fill="currentColor" />}
+        </button>
+        <button type="button" className="cr-icon-button cr-skip" onClick={() => seekBy(15)} disabled={disabled || loading} aria-label="前进 15 秒">
+          <RotateCw size={18} /><span>15</span>
+        </button>
+        <div className="cr-player-times" aria-label={`已播放 ${formatDuration(current)}，共 ${formatDuration(actualDuration)}`}>
+          <strong>{formatDuration(current)}</strong><span>/</span><span>{formatDuration(actualDuration)}</span>
+        </div>
+        <label className="cr-rate">
+          <span className="cr-sr-only">播放速度</span>
+          <select
+            value={rate}
+            disabled={disabled}
+            onChange={(event) => {
+              setRate(event.target.value)
+              if (audioRef.current !== null) audioRef.current.playbackRate = Number(event.target.value)
+            }}
+            aria-label="播放速度"
+          >
+            <option value="0.75">0.75×</option>
+            <option value="1">1.0×</option>
+            <option value="1.25">1.25×</option>
+            <option value="1.5">1.5×</option>
+            <option value="2">2.0×</option>
+          </select>
+        </label>
+      </div>
+
+      <div className="cr-seek-row">
+        <input
+          className="cr-seek"
+          style={rangeStyle}
+          type="range"
+          min={0}
+          max={Math.max(0, actualDuration)}
+          step={0.1}
+          value={Math.min(current, Math.max(0, actualDuration))}
+          disabled={disabled || actualDuration <= 0}
+          onChange={(event) => {
+            const next = Number(event.target.value)
+            if (audioRef.current !== null) audioRef.current.currentTime = next
+            setCurrent(next)
+          }}
+          aria-label="播放进度"
+          aria-valuetext={`${formatDuration(current)} / ${formatDuration(actualDuration)}`}
+        />
+      </div>
+      {error !== '' && <div className="cr-player-error" role="alert"><AlertCircle size={15} />{error}</div>}
+    </div>
+  )
+}

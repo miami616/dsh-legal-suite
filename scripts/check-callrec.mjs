@@ -26,6 +26,7 @@ import { exportRecordings, restoreRecording, trashRecording, updateRecording } f
 import http from 'node:http'
 import { spawnSync } from 'node:child_process'
 import { createCallRecStore } from '../lib/domains/callrec/store/callrec-store.js'
+import { searchCallRecordings } from '../lib/domains/callrec/search.js'
 
 /* ---------------- 测试素材 ---------------- */
 
@@ -171,6 +172,36 @@ test('通讯录：姓名拼接与号码反查', () => {
   assert.equal(lookupContact(book, '8613800000001'), '甲')   // 完整号码仍可命中
   assert.equal(lookupContact(book, '3800000001'), undefined) // 后 8 位歧义不猜
   assert.equal(lookupContact(book, '10010'), undefined)
+})
+
+/* ---------------- 全库统一搜索 ---------------- */
+
+test('搜索：联系人、号码、备注、案件与内容使用同一入口', () => {
+  const records = [
+    { id: 'a', title: '合同履行沟通', contact: '测试联系人', fullNumber: '13800000000', callerNo: '', calledNo: '', startTime: '2026-12-06 10:00:00', note: '确认付款安排', caseName: '测试合同纠纷', duration: 10, file: '', size: 0, sha256: '', createdAt: '' },
+    { id: 'b', title: '', contact: '', fullNumber: '', callerNo: '10010', calledNo: '', startTime: '2026-12-05 10:00:00', duration: 20, file: '', size: 0, sha256: '', createdAt: '' },
+  ]
+  const details = {
+    a: { id: 'a', transcript: '双方确认下周三前付款', summary: '付款时间已经明确', todos: [{ text: '周五发送凭证', done: false }] },
+    b: { id: 'b', transcript: '线路测试', summary: '', todos: [] },
+  }
+  const search = (q) => searchCallRecordings(records, (id) => details[id], q)
+  assert.equal(search('测试联系人')[0].field, '联系人')
+  assert.equal(search('13800000000')[0].field, '号码')
+  assert.equal(search('付款安排')[0].field, '备注')
+  assert.equal(search('测试合同纠纷')[0].field, '关联案件')
+  assert.equal(search('下周三')[0].field, '逐字稿')
+  assert.equal(search('已经明确')[0].field, '纪要')
+  assert.equal(search('发送凭证')[0].field, '待办')
+  assert.equal(search('线路测试')[0].who, '10010', '没有联系人时用号码作为结果标题')
+})
+
+test('搜索：空格关键词按 AND 匹配，每条录音只出现一次', () => {
+  const records = [{ id: 'a', title: '案件沟通', contact: '', fullNumber: '', callerNo: '', calledNo: '', startTime: '', duration: 0, file: '', size: 0, sha256: '', createdAt: '' }]
+  const detail = () => ({ id: 'a', transcript: '下周三前支付合同尾款', todos: [] })
+  assert.equal(searchCallRecordings(records, detail, '下周三 尾款').length, 1)
+  assert.equal(searchCallRecordings(records, detail, '下周三 不存在').length, 0)
+  assert.equal(searchCallRecordings(records, detail, '   ').length, 0)
 })
 
 /* ---------------- 入库 ---------------- */

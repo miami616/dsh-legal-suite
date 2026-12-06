@@ -10,7 +10,7 @@
  * 运行：pnpm build && node scripts/check-callrec.mjs
  */
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, renameSync, readdirSync, statSync } from 'node:fs'
+import { copyFileSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, renameSync, readdirSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -490,4 +490,20 @@ test('扫描：会议录音 m4a 能收录，保留原名、不移动', { skip: s
 
   store.reconcile()
   assert.equal(store.list().filter((x) => x.file === f).length, 1, '重复体检不能产生第二条')
+})
+
+test('内容级去重：同一段音频换主键再入库，判重复而不是新增两条', async () => {
+  const { root, dataDir, recDir } = tmpRoot('contentdup')
+  const store = createCallRecStore(dataDir, recDir)
+  const deps = { store, recordingsDir: recDir, callLog: () => [] }
+  const src = putWav(recDir, '2026-12-03_100000_未知_未知_9s_aaaaaaaa.wav', 9)
+  const r1 = await ingestFile(src, deps, { id: 'firstid0000000000000000000aaaa' })
+  assert.equal(r1.ok, true, r1.error)
+  // 同一段音频复制一份，换成另一个主键（模拟「本地收过一次、来源系统又同步一次」）
+  const copy = join(root, 'copy.wav')
+  copyFileSync(r1.file, copy)
+  const r2 = await ingestFile(copy, deps, { id: 'secondid0000000000000000bbbb' })
+  assert.equal(r2.duplicate, true, '内容相同必须判重复')
+  assert.equal(r2.id, r1.id, '应指向已有那条记录')
+  assert.equal(store.list().length, 1, '库里不能多出一条')
 })

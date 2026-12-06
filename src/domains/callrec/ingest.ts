@@ -9,6 +9,7 @@
  *      `YYYY-MM-DD_HHMMSS_方向_号码_时长s_id8.wav`
  *   4. 失败即返回原因，绝不假装成功
  */
+import { createHash } from 'node:crypto'
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, extname, join, resolve } from 'node:path'
@@ -65,6 +66,11 @@ export interface IngestFileOptions {
   title?: string
   /** 会议类录音的文件名标签（现场 / 音视频）；缺省按 kind 推导 */
   label?: string
+}
+
+/** bytes 的内容哈希（与 sha256File 同算法），供内容级去重使用。 */
+function sha256Buffer(buf: Buffer): string {
+  return createHash('sha256').update(buf).digest('hex')
 }
 
 /* ─────────────────── 本机通话记录（CallHistoryDB） ─────────────────── */
@@ -165,6 +171,25 @@ function placeAndIndex(
   const number = hit !== undefined ? normalizeNumber(hit.row.number) : (parsedName?.number ?? '')
   const contact = hit?.row.contact || existing?.contact || ''
   const start = new Date(hit !== undefined ? hit.row.ts : base.getTime())
+
+  /**
+   * 内容级去重：同一段音频可能以不同主键进库两次——
+   * 例如先用 file:<内容哈希> 收进本地，随后来源系统（viaim / 云犀）又按自己的 id 同步一次。
+   * 主键不同，只按 id 去重拦不住，只能在落盘前比对内容哈希。
+   */
+  const srcSha = input.bytes !== undefined ? sha256Buffer(input.bytes) : sha256File(input.sourceFile!)
+  if (srcSha !== '') {
+    const twin = deps.store.list().find((x) =>
+      x.id !== id && x.sha256 !== undefined && x.sha256 === srcSha && x.file !== '' && existsSync(x.file))
+    if (twin !== undefined) {
+      return {
+        ok: true, duplicate: true, id: twin.id, file: twin.file, startTime: twin.startTime,
+        callType: twin.callType, number: twin.fullNumber ?? twin.callerNo, contact: twin.contact,
+        duration: twin.duration,
+        matchStatus: twin.matchStatus === 'unmatched' ? 'unmatched' : 'matched',
+      }
+    }
+  }
 
   const source = input.options?.source ?? existing?.source ?? (isCallId(id) ? 'yunxi' : 'local')
   // 按渠道再分一层：一个库里可能同时有运营商录音、耳机、语音备忘录，混在月份目录里分不清

@@ -1,6 +1,6 @@
 {
   "name": "dsh-legal-suite",
-  "version": "0.3.3",
+  "version": "0.3.12",
   "description": "AI 驱动的法律行业案件管理与 Agent 工具：诉讼案件 / 非诉项目 / 任务中心 / 期限引擎 / 技能与 MCP，Agent 预设直接办案，运行于 DeepSeek Harness。",
   "type": "module",
   "license": "GPL-3.0",
@@ -326,7 +326,10 @@
     "check:reminder": "tsc -p tsconfig.build.json && node scripts/check-reminder.mjs && node scripts/check-reminder-tick.mjs && node scripts/check-weekly.mjs && node scripts/check-weekly-image.mjs",
     "check:event-type": "tsc -p tsconfig.build.json && node scripts/check-event-type.mjs",
     "reminder:image": "node scripts/render-reminder-image.mjs",
-    "check:weekly": "tsc -p tsconfig.build.json && node scripts/check-weekly.mjs && node scripts/check-weekly-image.mjs"
+    "check:weekly": "tsc -p tsconfig.build.json && node scripts/check-weekly.mjs && node scripts/check-weekly-image.mjs",
+    "check:callrec": "tsc -p tsconfig.build.json && node scripts/check-callrec.mjs",
+    "check:yunxi-sync": "tsc -p tsconfig.build.json && node scripts/check-yunxi-sync.mjs",
+    "check:viaim-sync": "tsc -p tsconfig.build.json && node scripts/check-viaim-sync.mjs"
   },
   "publishConfig": {
     "access": "public"

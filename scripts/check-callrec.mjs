@@ -1,0 +1,492 @@
+/**
+ * check-callrec.mjs — 通话录音域的离线回归测试。
+ *
+ * 全程在临时目录里跑，不碰真实录音库、不碰本机 CallHistory：
+ *   · wav 解析 / 命名规则 / 通话记录匹配（纯函数）
+ *   · 入库命名、重复入库、匹配不上的兜底
+ *   · 索引体检：local: 主键归一、路径自愈、缺失文件不丢条目
+ *   · 库维护：_orphans 恢复、幂等、认不出的文件原地保留
+ *
+ * 运行：pnpm build && node scripts/check-callrec.mjs
+ */
+import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, renameSync, readdirSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+
+import {
+  buildRecordingName, dateFromName, idTail, isCallId, matchCallLog, normalizeNumber,
+  parseRecordingName, parseWavBuffer, readWavMeta, timeFromCallId,
+} from '../lib/domains/callrec/core.js'
+import { ingestFile, ingestLink, repairLibrary } from '../lib/domains/callrec/ingest.js'
+import { buildContactBook, joinName, lookupContact } from '../lib/domains/callrec/contacts.js'
+import { downloadViaBrowser, findBrowser } from '../lib/domains/callrec/browser-download.js'
+import { exportRecordings, restoreRecording, trashRecording, updateRecording } from '../lib/domains/callrec/manage.js'
+import http from 'node:http'
+import { spawnSync } from 'node:child_process'
+import { createCallRecStore } from '../lib/domains/callrec/store/callrec-store.js'
+
+/* ---------------- 测试素材 ---------------- */
+
+/** 生成一个真实结构的 wav（单声道 16kHz），时长精确。 */
+function makeWav(seconds) {
+  const sampleRate = 16000
+  const dataSize = Math.round(seconds * sampleRate * 2)
+  const buf = Buffer.alloc(44 + dataSize)
+  buf.write('RIFF', 0, 'ascii')
+  buf.writeUInt32LE(36 + dataSize, 4)
+  buf.write('WAVE', 8, 'ascii')
+  buf.write('fmt ', 12, 'ascii')
+  buf.writeUInt32LE(16, 16)
+  buf.writeUInt16LE(1, 20)
+  buf.writeUInt16LE(1, 22)
+  buf.writeUInt32LE(sampleRate, 24)
+  buf.writeUInt32LE(sampleRate * 2, 28)
+  buf.writeUInt16LE(2, 32)
+  buf.writeUInt16LE(16, 34)
+  buf.write('data', 36, 'ascii')
+  buf.writeUInt32LE(dataSize, 40)
+  return buf
+}
+
+const CALL_ID = '261203173225797700010247000b24bf'   // 2026-12-03 17:32:25
+const TALK_TS = new Date(2026, 11, 3, 17, 32, 26).getTime()
+const TALK = [{
+  key: `${TALK_TS}|10010`,
+  ts: TALK_TS,
+  duration: 308.23,
+  outgoing: true,
+  number: '10010',
+}]
+
+function tmpRoot(tag) {
+  const root = mkdtempSync(join(tmpdir(), `callrec-test-${tag}-`))
+  const dataDir = join(root, '.dsh', 'agentlex', 'callrec')
+  const recDir = join(root, '录音库')
+  mkdirSync(dataDir, { recursive: true })
+  mkdirSync(recDir, { recursive: true })
+  writeFileSync(join(dataDir, 'meta.json'), JSON.stringify({ recordingsDir: recDir }))
+  return { root, dataDir, recDir }
+}
+
+/** 写入一条规范命名的录音，返回路径。 */
+function putWav(recDir, name, seconds) {
+  const dir = join(recDir, name.slice(0, 7))
+  mkdirSync(dir, { recursive: true })
+  const p = join(dir, name)
+  writeFileSync(p, makeWav(seconds))
+  return p
+}
+
+const REC_NAME = '2026-12-03_173226_呼出_10010_308s_000b24bf.wav'
+
+/* ---------------- 纯函数 ---------------- */
+
+test('wav 头解析：时长按 data chunk 算，不受额外 chunk 影响', () => {
+  const buf = makeWav(12)
+  const meta = parseWavBuffer(buf)
+  assert.equal(meta.ok, true)
+  assert.equal(meta.channels, 1)
+  assert.equal(meta.sampleRate, 16000)
+  assert.ok(Math.abs(meta.duration - 12) < 0.01, `duration=${meta.duration}`)
+})
+
+test('callId 规则与时间解析', () => {
+  assert.equal(isCallId(CALL_ID), true)
+  assert.equal(isCallId('local:abc'), false)
+  assert.equal(idTail(CALL_ID), '000b24bf')
+  assert.equal(idTail('file:0123456789abcdef'), '01234567')
+  const d = timeFromCallId(CALL_ID)
+  assert.equal(d.getFullYear(), 2026)
+  assert.equal(d.getMonth(), 11)
+  assert.equal(d.getDate(), 3)
+  assert.equal(d.getHours(), 17)
+  assert.equal(d.getMinutes(), 32)
+  assert.equal(d.getSeconds(), 25)
+})
+
+test('命名规则单一实现、可往返解析', () => {
+  const start = new Date(2026, 11, 3, 17, 32, 26)
+  const name = buildRecordingName({ start, direction: '呼出', number: '10010', duration: 308.2, id8: '000b24bf' })
+  assert.equal(name, REC_NAME)
+  const parsed = parseRecordingName(name)
+  assert.deepEqual(parsed, {
+    date: '2026-12-03', clock: '173226', direction: '呼出',
+    number: '10010', duration: 308, id8: '000b24bf',
+  })
+  assert.equal(dateFromName(parsed).getTime(), start.getTime())
+  // 号码未知时也必须是稳定文件名（不能再出现「通话_未知」和「未知_未知」两套）
+  const unknown = buildRecordingName({ start, direction: '未知', number: '', duration: 0, id8: 'ab12cd34' })
+  assert.equal(unknown, '2026-12-03_173226_未知_未知_0s_ab12cd34.wav')
+  assert.equal(parseRecordingName(unknown).number, '')
+})
+
+test('号码归一化', () => {
+  assert.equal(normalizeNumber('+86 138-0013-8000'), '13800138000')
+  assert.equal(normalizeNumber('02131372117'), '02131372117')
+  assert.equal(normalizeNumber(''), '')
+})
+
+test('通话记录匹配：时间窗内 + 时长容差内取最优', () => {
+  const rows = [
+    { key: 'a', ts: TALK_TS - 60_000, duration: 308, outgoing: true, number: '111' },
+    { key: 'b', ts: TALK_TS + 2_000, duration: 307.5, outgoing: false, number: '222' },
+    { key: 'c', ts: TALK_TS, duration: 12, outgoing: true, number: '333' },
+  ]
+  const hit = matchCallLog(new Date(2026, 11, 3, 17, 32, 25).getTime(), 308.2, rows)
+  assert.equal(hit.row.number, '222')
+  // 时长差太大（12s 的通话 vs 308s 录音）不能错配
+  const none = matchCallLog(TALK_TS, 308.2, [{ key: 'c', ts: TALK_TS, duration: 12, outgoing: true, number: '333' }])
+  assert.equal(none, undefined)
+  // 已被其它录音占用的通话不再匹配
+  const used = new Set([hit.row.key])
+  assert.notEqual(matchCallLog(new Date(2026, 11, 3, 17, 32, 25).getTime(), 308.2, rows, used).row.number, '222')
+})
+
+test('通话记录匹配：iOS 把时长写成 0 时，靠时间窗兜底但排在可信记录之后', () => {
+  const base = new Date(2026, 11, 3, 8, 39, 38).getTime()
+  const zero = [{ key: 'z', ts: base + 26_000, duration: 0, outgoing: false, number: '02131372117' }]
+  const hit = matchCallLog(base, 23, zero)
+  assert.equal(hit.row.number, '02131372117')
+  // 时间差超过 60 秒的 0 时长记录不接受，避免乱配
+  assert.equal(matchCallLog(base, 23, [{ ...zero[0], ts: base + 120_000 }]), undefined)
+  // 同一时间窗里有时长可信的记录时，0 时长记录排在后面
+  const both = [{ ...zero[0] }, { key: 'ok', ts: base + 20_000, duration: 23, outgoing: false, number: '999' }]
+  assert.equal(matchCallLog(base, 23, both).row.number, '999')
+})
+
+test('通讯录：姓名拼接与号码反查', () => {
+  assert.equal(joinName('三', '张', '', ''), '张三')
+  assert.equal(joinName('', '', '某某公司', ''), '某某公司')
+  assert.equal(joinName('', '', '', '甲方'), '甲方')
+  const book = buildContactBook([
+    { name: '李妍', number: '+86 151-6506-0422' },
+    { name: '刘青主任', number: '13953160090' },
+    { name: '甲', number: '8613800000001' },
+    { name: '乙', number: '8613800000001' },   // 同号不同名 → 后 8 位歧义，不用
+  ])
+  assert.equal(lookupContact(book, '15165060422'), '李妍')
+  assert.equal(lookupContact(book, '13953160090'), '刘青主任')
+  assert.equal(lookupContact(book, '8613800000001'), '甲')   // 完整号码仍可命中
+  assert.equal(lookupContact(book, '3800000001'), undefined) // 后 8 位歧义不猜
+  assert.equal(lookupContact(book, '10010'), undefined)
+})
+
+/* ---------------- 入库 ---------------- */
+
+test('入库：本地 wav 按 callId 时间 + 通话记录命名，重复导入不产生第二个文件', async () => {
+  const { root, dataDir, recDir } = tmpRoot('ingest')
+  const store = createCallRecStore(dataDir, recDir)
+  const deps = { store, recordingsDir: recDir, callLog: () => TALK }
+
+  // 模拟浏览器下载得到的两份同名文件
+  const down1 = join(root, `${CALL_ID}.wav`)
+  writeFileSync(down1, makeWav(308.2))
+  const first = await ingestFile(down1, deps)
+  assert.equal(first.ok, true)
+  assert.equal(first.matchStatus, 'matched')
+  assert.equal(first.callType, '呼出')
+  assert.equal(first.number, '10010')
+  assert.equal(first.duration, 308)
+  assert.equal(first.startTime, '2026-12-03 17:32:26')
+  assert.equal(first.file, join(recDir, '2026-12', REC_NAME))
+  assert.equal(existsSync(first.file), true)
+  assert.equal(existsSync(down1), false, '导入后源文件应被移走，不留副本')
+
+  const down2 = join(root, `${CALL_ID}.wav`)
+  writeFileSync(down2, makeWav(308.2))
+  const second = await ingestFile(down2, deps)
+  assert.equal(second.ok, true)
+  assert.equal(second.duplicate, true)
+  const rec = store.get(CALL_ID)
+  assert.equal(rec.fullNumber, '10010')
+  assert.equal(rec.matchStatus, 'matched')
+})
+
+test('入库：文件名里没有 callId 时用内容哈希做主键，改名也不变', async () => {
+  const { root, dataDir, recDir } = tmpRoot('hash')
+  const store = createCallRecStore(dataDir, recDir)
+  const a = join(root, '录音 001.wav')
+  writeFileSync(a, makeWav(9))
+  const r = await ingestFile(a, { store, recordingsDir: recDir, callLog: () => [] })
+  assert.equal(r.ok, true)
+  assert.match(r.id, /^file:[0-9a-f]{16}$/)
+  assert.match(r.file, /\d{4}-\d{2}-\d{2}_\d{6}_未知_未知_9s_[0-9a-f]{8}\.wav$/)
+  assert.equal(store.list().length, 1)
+})
+
+test('入库：匹配不到通话记录也不崩，命名稳定为「未知_未知」', async () => {
+  const { root, dataDir, recDir } = tmpRoot('unmatched')
+  const store = createCallRecStore(dataDir, recDir)
+  const id = '261203090000000000000123abcd1234'
+  const src = join(root, `${id}.wav`)
+  writeFileSync(src, makeWav(9))
+  const r = await ingestFile(src, { store, recordingsDir: recDir, callLog: () => [] })
+  assert.equal(r.ok, true)
+  assert.equal(r.matchStatus, 'unmatched')
+  assert.equal(r.callType, '未知')
+  assert.equal(r.number, '')
+  assert.match(r.file, /2026-12-03_090000_未知_未知_9s_abcd1234\.wav$/)
+  assert.equal(store.get(id).matchStatus, 'unmatched')
+})
+
+test('入库：传云犀链接时下载并按 callId 命名，重复入库不重复下载', async () => {
+  const { dataDir, recDir } = tmpRoot('link')
+  const store = createCallRecStore(dataDir, recDir)
+  let downloads = 0
+  const link = `https://yunxi.uniin.cn/ai-law-h5/#/page-one-package/audio-download/index?downloadId=${CALL_ID}&downloadType=call&downloadCode=abcd12`
+  const deps = {
+    store, recordingsDir: recDir, callLog: () => TALK,
+    download: async () => { downloads += 1; return makeWav(308.2) },
+  }
+  const first = await ingestLink(link, deps)
+  assert.equal(first.ok, true)
+  assert.equal(first.matchStatus, 'matched')
+  assert.equal(first.callType, '呼出')
+  assert.equal(first.number, '10010')
+  assert.equal(first.file, join(recDir, '2026-12', REC_NAME))
+  assert.equal(existsSync(first.file), true)
+
+  const second = await ingestLink(link, deps)
+  assert.equal(second.ok, true)
+  assert.equal(second.duplicate, true)
+  assert.equal(downloads, 1, '重复入库不应该再下载')
+  assert.equal(store.list().length, 1)
+})
+
+test('入库：非云犀链接直接拒绝，不发请求', async () => {
+  const { dataDir, recDir } = tmpRoot('badlink')
+  const store = createCallRecStore(dataDir, recDir)
+  let called = 0
+  const r = await ingestLink('https://example.com/x?downloadId=1', {
+    store, recordingsDir: recDir, download: async () => { called += 1; return makeWav(1) },
+  })
+  assert.equal(r.ok, false)
+  assert.equal(called, 0)
+  assert.equal(store.list().length, 0)
+})
+
+/* ---------------- 索引体检 ---------------- */
+
+test('体检：local: 主键归一为 callId，转写/纪要一并迁移', () => {
+  const { dataDir, recDir } = tmpRoot('reconcile')
+  const file = putWav(recDir, REC_NAME, 308)
+  mkdirSync(join(recDir, '_transcripts'), { recursive: true })
+  writeFileSync(join(recDir, '_transcripts', `${CALL_ID}.json`), JSON.stringify({ id: CALL_ID, transcript: '正式转写' }))
+  const localId = 'local:2026-12-2026-12-03_173226_呼出_10010_308s_000b24bf'
+  writeFileSync(join(recDir, '_transcripts', `${localId}.json`), JSON.stringify({ id: localId, transcript: '', summary: '旧纪要', todos: [{ text: '回电', done: false }] }))
+  writeFileSync(join(recDir, 'recordings.json'), JSON.stringify([{
+    id: localId, startTime: '2026-12-03 17:32:26', callType: '呼出', callerNo: '10010', calledNo: '',
+    duration: 308, file, size: statSync(file).size, sha256: '', createdAt: '2026-12-03T00:00:00.000Z', asr: 'none',
+  }]))
+
+  const store = createCallRecStore(dataDir, recDir)
+  const rec = store.get(CALL_ID)
+  assert.ok(rec, 'local: 主键应被归一为 callId')
+  assert.equal(store.get(localId), undefined)
+  const detail = store.detail(CALL_ID)
+  assert.equal(detail.transcript, '正式转写')
+  assert.equal(detail.summary, '旧纪要')
+  assert.equal(detail.todos.length, 1)
+  assert.equal(existsSync(join(recDir, '_transcripts', `${localId}.json.migrated`)), true)
+})
+
+test('体检：文件被外部改名后按文件名找回路径', () => {
+  const { dataDir, recDir } = tmpRoot('pathfix')
+  const file = putWav(recDir, REC_NAME, 308)
+  writeFileSync(join(recDir, 'recordings.json'), JSON.stringify([{
+    id: CALL_ID, startTime: '2026-12-03 17:32:26', callType: '呼出', callerNo: '10010', calledNo: '',
+    duration: 308, file: join(recDir, '2026-12', 'old-name.wav'), size: 0, sha256: '',
+    createdAt: '2026-12-03T00:00:00.000Z', asr: 'none',
+  }]))
+  const store = createCallRecStore(dataDir, recDir)
+  assert.equal(store.get(CALL_ID).file, file)
+  assert.equal(store.get(CALL_ID).missing, false)
+})
+
+test('体检：文件真的没了也保留条目并标 missing，不静默删除', () => {
+  const { dataDir, recDir } = tmpRoot('missing')
+  const file = putWav(recDir, REC_NAME, 308)
+  writeFileSync(join(recDir, 'recordings.json'), JSON.stringify([{
+    id: CALL_ID, startTime: '2026-12-03 17:32:26', callType: '呼出', callerNo: '10010', calledNo: '',
+    duration: 308, file, size: statSync(file).size, sha256: '', createdAt: '2026-12-03T00:00:00.000Z', asr: 'none',
+  }]))
+  const store = createCallRecStore(dataDir, recDir)
+  rmSync(file)
+  store.reconcile()
+  const rec = store.get(CALL_ID)
+  assert.ok(rec, '缺失文件的条目不能被丢弃')
+  assert.equal(rec.missing, true)
+  assert.equal(store.list().length, 1)
+})
+
+/* ---------------- 库维护 ---------------- */
+
+test('维护：_orphans 里的文件能按 id8 认回 callId 并恢复原位，且幂等', () => {
+  const { dataDir, recDir } = tmpRoot('repair')
+  const orphanDir = join(recDir, '_orphans')
+  mkdirSync(orphanDir, { recursive: true })
+  mkdirSync(join(recDir, '_transcripts'), { recursive: true })
+  writeFileSync(join(recDir, '_transcripts', `${CALL_ID}.json`), JSON.stringify({ id: CALL_ID, transcript: 'x' }))
+  writeFileSync(join(orphanDir, REC_NAME), makeWav(308.2))
+  // 认不出的文件：必须原地保留
+  writeFileSync(join(orphanDir, 'random-voice.wav'), makeWav(3))
+
+  const store = createCallRecStore(dataDir, recDir)
+  const dry = repairLibrary(store, recDir, { dryRun: true, callLog: () => TALK })
+  assert.equal(dry.dryRun, true)
+  assert.equal(dry.renamed, 1)
+  assert.equal(dry.recovered, 1)
+  assert.equal(dry.unrecognized, 1)
+  assert.equal(existsSync(join(orphanDir, REC_NAME)), true, 'dryRun 不能移动文件')
+
+  // 通话记录里没有名字（ZNAME 空）时，必须保留索引里已有的联系人
+  const withContact = { ...store.get(CALL_ID), contact: '李妍' }
+  store.upsert(withContact)
+  const done = repairLibrary(store, recDir, { callLog: () => TALK })
+  assert.equal(store.get(CALL_ID).contact, '李妍', 'repair 不能把已有联系人清空')
+  assert.equal(done.recovered, 1)
+  assert.equal(done.renamed, 1)
+  const restored = join(recDir, '2026-12', REC_NAME)
+  assert.equal(existsSync(restored), true)
+  assert.equal(existsSync(join(orphanDir, REC_NAME)), false)
+  assert.equal(store.get(CALL_ID).file, restored)
+  assert.equal(store.get(CALL_ID).matchStatus, 'matched')
+
+  // 认不出的仍在原地
+  assert.equal(existsSync(join(orphanDir, 'random-voice.wav')), true)
+
+  const again = repairLibrary(store, recDir, { callLog: () => TALK })
+  assert.equal(again.renamed, 0, '第二次维护不应再改名')
+  assert.equal(again.recovered, 0)
+})
+
+test('维护：同一份录音重复落盘时，第二份进 _duplicates，不覆盖', () => {
+  const { dataDir, recDir } = tmpRoot('dup')
+  mkdirSync(join(recDir, '_transcripts'), { recursive: true })
+  writeFileSync(join(recDir, '_transcripts', `${CALL_ID}.json`), JSON.stringify({ id: CALL_ID, transcript: 'x' }))
+  const first = putWav(recDir, REC_NAME, 308.2)
+  // 同一条录音的副本被放进了另一个月份目录
+  const dupDir = join(recDir, '2026-11')
+  mkdirSync(dupDir, { recursive: true })
+  writeFileSync(join(dupDir, REC_NAME), readFileSync(first))
+
+  const store = createCallRecStore(dataDir, recDir)
+  const report = repairLibrary(store, recDir, { callLog: () => TALK })
+  assert.ok(report.duplicates >= 1, `duplicates=${report.duplicates}`)
+  assert.equal(existsSync(join(recDir, '_duplicates')), true)
+  assert.equal(existsSync(first), true, '原有文件不能被覆盖/删除')
+})
+
+test('真实库形态：索引与文件同名不同路径时不会产生 local: 重复条目', () => {
+  const { dataDir, recDir } = tmpRoot('nodup')
+  const file = putWav(recDir, REC_NAME, 308)
+  mkdirSync(join(recDir, '_transcripts'), { recursive: true })
+  writeFileSync(join(recDir, '_transcripts', `${CALL_ID}.json`), JSON.stringify({ id: CALL_ID }))
+  writeFileSync(join(recDir, 'recordings.json'), JSON.stringify([{
+    id: CALL_ID, startTime: '2026-12-03 17:32:26', callType: '呼出', callerNo: '10010', calledNo: '',
+    duration: 308, file, size: statSync(file).size, sha256: '', createdAt: '2026-12-03T00:00:00.000Z', asr: 'none',
+  }]))
+  const store = createCallRecStore(dataDir, recDir)
+  store.reconcile()
+  store.reconcile()
+  assert.equal(store.list().length, 1)
+  assert.equal(store.list()[0].id, CALL_ID)
+})
+
+/* ---------------- 浏览器下载（本地 mock，不碰云犀） ---------------- */
+
+test('浏览器下载：打开页面 → 点「下载音频」→ 拦截响应拿到 wav', { skip: findBrowser() === undefined }, async () => {
+  const wav = makeWav(3)
+  const server = http.createServer((req, res) => {
+    if ((req.url ?? '').startsWith('/page')) {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' })
+      res.end(`<!doctype html><meta charset="utf-8"><button><span>下载音频</span></button>
+<script>
+document.querySelector('button').onclick = async () => {
+  const r = await fetch('/recording/download/wx', { method: 'POST', body: '{}' });
+  const b = await r.arrayBuffer();
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([b]));
+  a.download = 'x.wav';
+  a.click();
+};
+</script>`)
+      return
+    }
+    if ((req.url ?? '').startsWith('/recording/download/wx')) {
+      res.writeHead(200, { 'content-type': 'audio/wav' })
+      res.end(wav)
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+  await new Promise((r) => server.listen(0, '127.0.0.1', r))
+  const port = server.address().port
+  try {
+    const got = await downloadViaBrowser(`http://127.0.0.1:${port}/page`, 30000)
+    assert.equal(got.toString('ascii', 0, 4), 'RIFF')
+    assert.ok(Math.abs(got.length - wav.length) <= 8, `bytes=${got.length} vs ${wav.length}`)
+  } finally {
+    server.close()
+  }
+})
+
+/* ---------------- 库管理：删除/恢复/编辑/导出 ---------------- */
+
+test('管理：删除进回收站、恢复回来，编辑与导出都生效', async () => {
+  const { root, dataDir, recDir } = tmpRoot('manage')
+  const store = createCallRecStore(dataDir, recDir)
+  const src = join(root, `${CALL_ID}.wav`)
+  writeFileSync(src, makeWav(308.2))
+  const ing = await ingestFile(src, { store, recordingsDir: recDir, callLog: () => TALK })
+  assert.equal(ing.ok, true)
+
+  updateRecording(store, CALL_ID, { title: '清算组沟通', contact: '李妍', note: '问合同', caseId: 'case-1', caseName: '张三诉李四' })
+  assert.equal(store.get(CALL_ID).title, '清算组沟通')
+  assert.equal(store.get(CALL_ID).contact, '李妍')
+  assert.equal(store.get(CALL_ID).note, '问合同')
+  assert.equal(store.get(CALL_ID).caseName, '张三诉李四')
+
+  const trashed = trashRecording(store, CALL_ID)
+  assert.ok(trashed.path.includes('/_trash/'))
+  assert.equal(existsSync(trashed.path), true)
+  assert.equal(store.get(CALL_ID).deleted, true)
+  assert.equal(existsSync(join(recDir, '_transcripts', `${CALL_ID}.json`)), false)
+
+  const back = restoreRecording(store, CALL_ID)
+  assert.equal(store.get(CALL_ID).deleted, false)
+  assert.equal(existsSync(back.file), true)
+  assert.ok(back.file.includes('/2026-'))
+  assert.equal(store.get(CALL_ID).note, '问合同', '恢复后编辑内容不能丢')
+
+  const exp = exportRecordings(store, [CALL_ID], join(root, '导出'))
+  assert.equal(exp.count, 1)
+  assert.equal(existsSync(join(exp.dir, '清单.md')), true)
+  const files = readdirSync(exp.dir)
+  assert.ok(files.some((f) => f.endsWith('.wav')))
+  assert.ok(files.some((f) => f.endsWith('.txt')))
+})
+
+/* ---------------- 多格式音频（会议录音） ---------------- */
+
+test('扫描：会议录音 m4a 能收录，保留原名、不移动', { skip: spawnSync('ffmpeg', ['-version']).status !== 0 }, () => {
+  const { dataDir, recDir } = tmpRoot('m4a')
+  const dir = join(recDir, '会议录音')
+  mkdirSync(dir, { recursive: true })
+  const f = join(dir, '清算组会议1204.m4a')
+  const made = spawnSync('ffmpeg', ['-y', '-loglevel', 'error', '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=mono', '-t', '3', '-c:a', 'aac', f])
+  assert.equal(made.status, 0, 'ffmpeg 生成 m4a 失败')
+
+  const store = createCallRecStore(dataDir, recDir)
+  const rec = store.list().find((x) => x.file === f)
+  assert.ok(rec, 'm4a 应被扫描收录')
+  assert.equal(rec.kind, 'meeting')
+  assert.ok(rec.duration >= 2 && rec.duration <= 4, `duration=${rec.duration}`)
+  assert.match(rec.id, /^file:[0-9a-f]{16}$/)
+
+  store.reconcile()
+  assert.equal(store.list().filter((x) => x.file === f).length, 1, '重复体检不能产生第二条')
+})

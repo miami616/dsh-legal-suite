@@ -1,238 +1,536 @@
 /**
- * callrec/ingest.ts — 录音入库的唯一入口。
+ * callrec/ingest.ts — 录音入库与库维护的唯一实现。
  *
  * 任何来源（云犀链接 / 本地文件）都走这里，保证：
  *   1. 按 callId 去重，重复入库直接返回 duplicate
- *   2. 时长从 wav 头读、时间从 callId 解，再用「时间±90s + 时长±3s」去本机通话记录反查
- *      号码与方向，补全元数据
- *   3. 统一命名 `YYYY-MM-DD_HHMMSS_方向_号码_时长s_id8.wav`
+ *   2. 时长从 wav 的 data chunk 算、时间从 callId 解，再用「时间±180s + 时长容差」
+ *      去本机通话记录反查号码与方向
+ *   3. 命名只走 core.buildRecordingName 一份规则：
+ *      `YYYY-MM-DD_HHMMSS_方向_号码_时长s_id8.wav`
  *   4. 失败即返回原因，绝不假装成功
  */
-import { spawn, spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
-import { downloadRecording, parseDownloadLink } from './download.ts'
-import type { CallRecStore } from './store/callrec-store.ts'
+import { basename, dirname, join, resolve } from 'node:path'
+import { spawnSync } from 'node:child_process'
+import {
+  buildRecordingName, dateFromName, formatDateTime, idTail, isCallId, matchCallLog,
+  monthDir, normalizeNumber, parseRecordingName, parseWavBuffer, readAudioMeta, isAudioFile, timeFromCallId,
+  type CallLogRow, type Direction,
+} from './core.ts'
+import { loadContactBook, lookupContact } from './contacts.ts'
+import { downloadRecording, parseDownloadLink, type ParsedLink } from './download.ts'
+import {
+  DUPLICATES_DIR, ORPHANS_DIR, buildId8Map, collectWavs, pathKey, readLegacyRows,
+  readTranscriptIds, sha16File, sha256File, type CallRecStore, type LegacyRow,
+} from './store/callrec-store.ts'
+import type { CallRecording } from './store/types.ts'
 
 export interface IngestResult {
   ok: boolean
   duplicate?: boolean
-  file?: string
   id?: string
+  file?: string
   startTime?: string
   callType?: string
   number?: string
   contact?: string
   duration?: number
+  /** matched=已对上本机通话记录；unmatched=只按 callId 时间命名，方向/号码待补 */
+  matchStatus?: 'matched' | 'unmatched'
+  matchDelta?: number
   error?: string
-}
-
-/** 从链接里取 callId（downloadId）与类型。 */
-export function parseLink(url: string): { id: string; type: string } | undefined {
-  if (!/yunxi\.uniin\.cn/.test(url)) return undefined
-  const q = new URLSearchParams((url.split('?')[1] ?? '').split('#')[0])
-  const id = (q.get('downloadId') ?? '').trim()
-  if (id === '') return undefined
-  return { id, type: (q.get('downloadType') ?? 'call').trim() }
-}
-
-function wavInfo(file: string): { duration: number; channels: number } {
-  try {
-    const b = readFileSync(file)
-    if (b.length < 44 || b.toString('ascii', 0, 4) !== 'RIFF') return { duration: 0, channels: 1 }
-    const byteRate = b.readUInt32LE(28)
-    const channels = b.readUInt16LE(22)
-    return { duration: byteRate > 0 ? Math.round((b.length - 44) / byteRate) : 0, channels }
-  } catch { return { duration: 0, channels: 1 } }
-}
-
-/** 用 callId 前 12 位解出通话时间（YYMMDDHHMMSS）。 */
-export function timeFromId(id: string): Date | undefined {
-  if (id.length < 12 || !/^\d{12}$/.test(id.slice(0, 12))) return undefined
-  const y = 2000 + Number(id.slice(0, 2))
-  const mo = Number(id.slice(2, 4))
-  const d = Number(id.slice(4, 6))
-  const hh = Number(id.slice(6, 8))
-  const mm = Number(id.slice(8, 10))
-  const ss = Number(id.slice(10, 12))
-  const t = new Date(y, mo - 1, d, hh, mm, ss)
-  return Number.isNaN(t.getTime()) ? undefined : t
-}
-
-interface CallRow { ts: number; dur: number; out: boolean; addr: string }
-
-/** 读本机通话记录（拷贝后读，避免锁库）。 */
-function loadCalls(): CallRow[] {
-  const src = join(homedir(), 'Library/Application Support/CallHistoryDB/CallHistory.storedata')
-  if (!existsSync(src)) return []
-  const dir = join(tmpdir(), `callrec-ch-${Date.now()}`)
-  mkdirSync(dir, { recursive: true })
-  const db = join(dir, 'CallHistory.storedata')
-  for (const suf of ['', '-wal', '-shm']) {
-    if (existsSync(src + suf)) copyFileSync(src + suf, db + suf)
-  }
-  const sql = sqlCommand(db)
-  rmSync(dir, { recursive: true, force: true })
-  return sql
-}
-
-function sqlCommand(db: string): CallRow[] {
-  try {
-    const r = spawnSyncSql(db)
-    if (r === undefined) return []
-    const rows: CallRow[] = []
-    for (const line of r.split('\n')) {
-      const parts = line.split('|')
-      if (parts.length < 4) continue
-      const ts = Number(parts[0]) + 978307200
-      const dur = Number(parts[1])
-      const out = parts[2] === '1'
-      if (!Number.isFinite(ts)) continue
-      rows.push({ ts, dur: Number.isFinite(dur) ? dur : 0, out, addr: (parts[3] ?? '').trim() })
-    }
-    return rows
-  } catch { return [] }
-}
-
-function spawnSyncSql(db: string): string | undefined {
-  const out: string[] = []
-  const p = spawn('sqlite3', ['-separator', '|', db,
-    'SELECT ZDATE, ZDURATION, ZORIGINATED, ZADDRESS FROM ZCALLRECORD WHERE ZADDRESS IS NOT NULL;'])
-  p.stdout.on('data', (b: Buffer) => out.push(b.toString('utf8')))
-  // 同步等待：用 spawnSync 更直接
-  return undefined
-}
-
-/** 同步查一次通话记录（用 spawnSync）。 */
-function queryCalls(): CallRow[] {
-  const src = join(homedir(), 'Library/Application Support/CallHistoryDB/CallHistory.storedata')
-  if (!existsSync(src)) return []
-  const dir = join(tmpdir(), `callrec-ch-${process.pid}-${Date.now()}`)
-  try {
-    mkdirSync(dir, { recursive: true })
-    const db = join(dir, 'CallHistory.storedata')
-    for (const suf of ['', '-wal', '-shm']) {
-      if (existsSync(src + suf)) copyFileSync(src + suf, db + suf)
-    }
-    const r = spawnSync('sqlite3', ['-separator', '|', db,
-      'SELECT ZDATE, ZDURATION, ZORIGINATED, ZADDRESS FROM ZCALLRECORD WHERE ZADDRESS IS NOT NULL;'],
-    { encoding: 'utf8', timeout: 20000 })
-    const rows: CallRow[] = []
-    for (const line of String(r.stdout ?? '').split('\n')) {
-      const p = line.split('|')
-      if (p.length < 4) continue
-      const ts = Number(p[0]) + 978307200
-      const dur = Number(p[1])
-      if (!Number.isFinite(ts) || !String(p[3]).trim()) continue
-      rows.push({ ts, dur: Number.isFinite(dur) ? dur : 0, out: p[2] === '1', addr: String(p[3]).trim() })
-    }
-    return rows
-  } catch { return [] } finally { rmSync(dir, { recursive: true, force: true }) }
-}
-
-function fmtNum(n: string): string {
-  const d = n.replace(/\D/g, '').replace(/^86(?=\d{11})/, '')
-  return d
 }
 
 export interface IngestDeps {
   store: CallRecStore
   /** 录音目录（唯一存放位置） */
   recordingsDir: string
+  /** 通话记录来源；默认读本机 CallHistory，测试可注入 */
+  callLog?: () => CallLogRow[]
+  /** 下载实现；默认用本机浏览器打开页面下载，测试可注入 */
+  download?: (link: ParsedLink, options?: { pageUrl?: string }) => Promise<Buffer>
 }
 
-/** 入库主流程。 */
+export interface IngestFileOptions {
+  /** 手动指定 callId（文件名里没有时用） */
+  id?: string
+  /** 手动指定通话时间 yyyy-MM-dd HH:mm:ss */
+  time?: string
+  /** 录音类型；缺省 call（通话） */
+  kind?: 'call' | 'meeting' | 'other'
+  /** 来源标记；缺省按 id 推断（云犀 callId → yunxi，其余 → local） */
+  source?: 'yunxi' | 'viaim' | 'icloud' | 'auday' | 'local'
+  /** 显示用标题（写索引，不改文件名） */
+  title?: string
+}
+
+/* ─────────────────── 本机通话记录（CallHistoryDB） ─────────────────── */
+
+const CALLHISTORY = join(homedir(), 'Library/Application Support/CallHistoryDB/CallHistory.storedata')
+const FIELD_SEP = String.fromCharCode(31)
+
+/**
+ * 读本机通话记录。先复制数据库（含 -wal/-shm）再查，避免锁库。
+ * ZDATE 是 2001-01-01 起的秒数，ZDURATION 秒，ZORIGINATED=1 为呼出。
+ */
+export function loadCallLog(): CallLogRow[] {
+  if (!existsSync(CALLHISTORY)) return []
+  let dir = ''
+  try {
+    dir = mkdtempSync(join(tmpdir(), 'callrec-ch-'))
+    const db = join(dir, 'CallHistory.storedata')
+    for (const suf of ['', '-wal', '-shm']) {
+      if (existsSync(CALLHISTORY + suf)) copyFileSync(CALLHISTORY + suf, db + suf)
+    }
+    const bin = existsSync('/usr/bin/sqlite3') ? '/usr/bin/sqlite3' : 'sqlite3'
+    const sql = 'SELECT ZDATE, ZDURATION, ZORIGINATED, ZADDRESS, ZNAME FROM ZCALLRECORD WHERE ZADDRESS IS NOT NULL AND ZDATE IS NOT NULL;'
+    const r = spawnSync(bin, ['-separator', FIELD_SEP, db, sql], {
+      encoding: 'utf8', timeout: 20000, maxBuffer: 64 * 1024 * 1024,
+    })
+    const book = loadContactBook()
+    const rows: CallLogRow[] = []
+    for (const line of String(r.stdout ?? '').split('\n')) {
+      if (line.trim() === '') continue
+      const p = line.split(FIELD_SEP)
+      const z = Number(p[0])
+      if (!Number.isFinite(z)) continue
+      const ts = Math.round((z + 978307200) * 1000)
+      const duration = Number(p[1])
+      const number = normalizeNumber(String(p[3] ?? ''))
+      if (number === '') continue
+      // ZNAME 多数为空，真正的名字从通讯录反查
+      const contact = String(p[4] ?? '').trim() || lookupContact(book, number) || ''
+      rows.push({
+        key: `${ts}|${number}`,
+        ts,
+        duration: Number.isFinite(duration) ? duration : 0,
+        outgoing: String(p[2] ?? '') === '1',
+        number,
+        contact,
+      })
+    }
+    return rows
+  } catch {
+    return []
+  } finally {
+    if (dir !== '') rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+/** 兼容旧导出名。 */
+export const timeFromId = timeFromCallId
+
+/* ───────────────────────── 入库 ───────────────────────── */
+
+function moveFile(src: string, dest: string): void {
+  try {
+    renameSync(src, dest)
+  } catch {
+    copyFileSync(src, dest)
+    unlinkSync(src)
+  }
+}
+
+function ensureDir(dir: string): void {
+  mkdirSync(dir, { recursive: true })
+}
+
+/**
+ * 落盘 + 命名 + 索引：云犀链接入库与本地文件导入共用这一份实现。
+ * 规则只在这里写一次，避免两条路径各拼一套文件名。
+ */
+function placeAndIndex(
+  input: { id: string; bytes?: Buffer; sourceFile?: string; options?: IngestFileOptions; existing?: CallRecording },
+  deps: IngestDeps,
+): IngestResult {
+  const { id, existing } = input
+  const wav = input.bytes !== undefined ? parseWavBuffer(input.bytes) : readAudioMeta(input.sourceFile!)
+  if (!wav.ok || wav.duration <= 0) return { ok: false, error: '读不出音频时长，可能不是完整 wav' }
+
+  const parsedName = input.sourceFile === undefined ? undefined : parseRecordingName(input.sourceFile)
+  const base = timeFromCallId(id)
+    ?? parseStartTime(input.options?.time)
+    ?? (parsedName === undefined ? undefined : dateFromName(parsedName))
+    ?? (input.sourceFile !== undefined ? new Date(statSync(input.sourceFile).mtimeMs) : new Date())
+
+  const duration = wav.duration
+  const calls = (deps.callLog ?? loadCallLog)()
+  const hit = duration > 0 ? matchCallLog(base.getTime(), duration, calls) : undefined
+  const direction: Direction = hit !== undefined
+    ? (hit.row.outgoing ? '呼出' : '呼入')
+    : (parsedName?.direction ?? '未知')
+  const number = hit !== undefined ? normalizeNumber(hit.row.number) : (parsedName?.number ?? '')
+  const contact = hit?.row.contact || existing?.contact || ''
+  const start = new Date(hit !== undefined ? hit.row.ts : base.getTime())
+
+  const destDir = join(deps.recordingsDir, monthDir(start))
+  ensureDir(destDir)
+  const keepName = input.sourceFile !== undefined && !/\.wav$/i.test(input.sourceFile)
+  let dest = join(destDir, buildRecordingName({ start, direction, number, duration, id8: idTail(id) }))
+  if (keepName) {
+    // 会议录音等原文有语义（「清算组会议1204.m4a」），保留原名，不套通话命名
+    const base = basename(input.sourceFile!)
+    dest = join(destDir, base)
+    if (existsSync(dest) && pathKey(dest) !== pathKey(input.sourceFile!)) {
+      dest = join(destDir, base.replace(/(\.[^.]+)$/, `_${idTail(id)}$1`))
+    }
+  }
+
+  if (input.bytes !== undefined) {
+    // 幂等：同名同大小不重复写盘
+    const already = existsSync(dest) && statSync(dest).size === input.bytes.length
+    if (!already) {
+      const tmp = `${dest}.part`
+      writeFileSync(tmp, input.bytes)
+      renameSync(tmp, dest)
+    }
+  } else if (input.sourceFile !== undefined && pathKey(dest) !== pathKey(input.sourceFile)) {
+    if (existsSync(dest) && statSync(dest).size !== statSync(input.sourceFile).size) {
+      return { ok: false, error: `目标文件已存在且内容不同：${dest}` }
+    }
+    if (!existsSync(dest)) moveFile(input.sourceFile, dest)
+  }
+  const size = statSync(dest).size
+
+  // 旧记录指向别的文件：内容一致才清理，避免误删
+  if (existing !== undefined && existing.file !== '' && pathKey(existing.file) !== pathKey(dest) && existsSync(existing.file)) {
+    try {
+      if (statSync(existing.file).size === size && sha256File(existing.file) === sha256File(dest)) unlinkSync(existing.file)
+    } catch { /* 清理失败不影响入库 */ }
+  }
+
+  const rec: CallRecording = {
+    id,
+    startTime: formatDateTime(start),
+    callType: direction === '未知' ? '' : direction,
+    callerNo: number,
+    calledNo: '',
+    duration: Math.round(duration),
+    file: dest,
+    size,
+    sha256: existing?.sha256 !== undefined && existing.sha256 !== '' && existing.size === size ? existing.sha256 : sha256File(dest),
+    kind: input.options?.kind ?? existing?.kind ?? 'call',
+    fullNumber: number,
+    contact: contact === '' ? undefined : contact,
+    createdAt: existing?.createdAt ?? new Date().toISOString(),
+    asr: existing?.asr ?? 'none',
+    title: input.options?.title ?? existing?.title,
+    note: existing?.note,
+    caseId: existing?.caseId,
+    caseName: existing?.caseName,
+    matchStatus: hit === undefined ? 'unmatched' : 'matched',
+    matchDelta: hit?.deltaSec,
+    source: input.options?.source ?? existing?.source ?? (isCallId(id) ? 'yunxi' : 'local'),
+  }
+  deps.store.upsert(rec)
+
+  return {
+    ok: true, duplicate: false, id, file: dest, startTime: rec.startTime,
+    callType: direction, number, contact, duration: Math.round(duration),
+    matchStatus: rec.matchStatus === 'unmatched' ? 'unmatched' : 'matched', matchDelta: rec.matchDelta,
+  }
+}
+
+/** 云犀一次性链接 → 下载 → 匹配通话记录 → 统一命名 → 入库。 */
 export async function ingestLink(url: string, deps: IngestDeps): Promise<IngestResult> {
-  const parsed = parseLink(url)
-  if (parsed === undefined) return { ok: false, error: '不是云犀下载链接（缺 downloadId 或域名不符）' }
+  if (!/yunxi\.uniin\.cn/.test(url)) return { ok: false, error: '不是云犀下载链接（域名不符）' }
   const link = parseDownloadLink(url)
   if (link === undefined) return { ok: false, error: '链接里缺 downloadId 或 downloadCode' }
   const { id } = link
+  if (!isCallId(id)) return { ok: false, error: `downloadId 不是标准 callId：${id}` }
 
   const existing = deps.store.get(id)
-  if (existing !== undefined) {
-    return { ok: true, duplicate: true, id, file: existing.file, startTime: existing.startTime,
-      callType: existing.callType, number: existing.fullNumber, duration: existing.duration }
+  if (existing !== undefined && existing.file !== '' && existsSync(existing.file)) {
+    return {
+      ok: true, duplicate: true, id, file: existing.file, startTime: existing.startTime,
+      callType: existing.callType, number: existing.fullNumber ?? existing.callerNo,
+      contact: existing.contact, duration: existing.duration,
+      matchStatus: existing.matchStatus === 'unmatched' ? 'unmatched' : 'matched',
+    }
   }
+
   let bytes: Buffer
   try {
-    bytes = await downloadRecording(link)
+    bytes = await (deps.download ?? downloadRecording)(link, { pageUrl: url })
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) }
   }
+  return placeAndIndex({ id, bytes, existing }, deps)
+}
 
-  const wav = { duration: 0, channels: 1 }
-  wav.duration = Math.round(((bytes.length - 44) / bytes.readUInt32LE(28)) || 0)
-  wav.channels = bytes.readUInt16LE(22)
-  const target = ''
-  const when = timeFromId(id)
-  let ts = when?.getTime() ?? statSync(target).mtimeMs
-  let direction = ''
-  let number = ''
-  if (wav.duration > 0) {
-    const hit = queryCalls()
-      .filter((c) => Math.abs(c.ts - ts) <= 90 && Math.abs(c.dur - wav.duration) <= 3)
-      .sort((a, b) => Math.abs(a.ts - ts) - Math.abs(b.ts - ts))[0]
-    if (hit !== undefined) {
-      ts = hit.ts
-      direction = hit.out ? '呼出' : '呼入'
-      number = fmtNum(hit.addr)
+/** 本地 wav 导入（浏览器手动下载 / 其它来源）。 */
+export async function ingestFile(file: string, deps: IngestDeps, options: IngestFileOptions = {}): Promise<IngestResult> {
+  const src = resolve(String(file ?? ''))
+  if (!existsSync(src)) return { ok: false, error: `文件不存在：${src}` }
+  if (!isAudioFile(src)) return { ok: false, error: '只支持音频文件（wav/m4a/mp3/aac/amr/ogg/flac）' }
+
+  const parsedName = parseRecordingName(src)
+  const id8Map = buildId8Map({
+    index: deps.store.list(),
+    transcriptIds: readTranscriptIds(deps.recordingsDir),
+    legacy: readLegacyRows(deps.recordingsDir),
+  })
+
+  let id = String(options.id ?? '').trim()
+  if (id === '') {
+    const m = /(\d{24}[0-9a-f]{8})/i.exec(basename(src))
+    if (m !== null && isCallId(m[1]!)) id = m[1]!.toLowerCase()
+  }
+  if (id === '' && parsedName !== undefined) id = id8Map.get(parsedName.id8) ?? ''
+  if (id === '') id = `file:${sha16File(src)}`
+
+  const existing = deps.store.get(id)
+  if (existing !== undefined && existing.file !== '' && existsSync(existing.file) && pathKey(existing.file) !== pathKey(src)) {
+    return {
+      ok: true, duplicate: true, id, file: existing.file, startTime: existing.startTime,
+      callType: existing.callType, number: existing.fullNumber ?? existing.callerNo,
+      contact: existing.contact, duration: existing.duration,
+      matchStatus: existing.matchStatus === 'unmatched' ? 'unmatched' : 'matched',
     }
   }
-  const d = new Date(ts)
-  const stamp = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
-  const clock = `${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}${String(d.getSeconds()).padStart(2, '0')}`
-  const name = `${stamp}_${clock}_${direction || '通话'}_${number || '未知'}_${wav.duration}s_${id.slice(-8)}.wav`
-  const dir = join(deps.recordingsDir, stamp.slice(0, 7))
-  mkdirSync(dir, { recursive: true })
-  const dest = join(dir, name)
-  writeFileSync(dest, bytes)
-  const finalPath = dest
-
-  const rec = {
-    id,
-    startTime: `${stamp} ${d.getHours().toString().padStart(2, '0')}:${d.getMinutes().toString().padStart(2, '0')}:${d.getSeconds().toString().padStart(2, '0')}`,
-    callType: direction,
-    callerNo: number,
-    calledNo: '',
-    duration: wav.duration,
-    file: finalPath,
-    size: statSync(finalPath).size,
-    sha256: '',
-    kind: 'call' as const,
-    fullNumber: number,
-    createdAt: new Date().toISOString(),
-    asr: 'none' as const,
-  }
-  deps.store.upsert(rec)
-  return { ok: true, id, file: finalPath, startTime: rec.startTime, callType: direction,
-    number, duration: wav.duration, duplicate: false }
+  return placeAndIndex({ id, sourceFile: src, options, existing }, deps)
 }
 
-function listWavs(dir: string): string[] {
-  const out: string[] = []
-  const walk = (d: string): void => {
-    try {
-      for (const e of readdirSync(d, { withFileTypes: true })) {
-        const p = join(d, e.name)
-        if (e.isDirectory()) walk(p)
-        else if (e.name.toLowerCase().endsWith('.wav')) out.push(p)
+/* ───────────────────────── 库维护 ───────────────────────── */
+
+export interface RepairItem {
+  file: string
+  id?: string
+  action: 'kept' | 'renamed' | 'recovered' | 'duplicate' | 'unrecognized' | 'planned'
+  from?: string
+  to?: string
+  startTime?: string
+  callType?: string
+  number?: string
+  duration?: number
+}
+
+export interface RepairReport {
+  /** 扫描到的 wav 总数 */
+  total: number
+  /** 改名/移动成功 */
+  renamed: number
+  /** 从 _orphans 恢复到正常目录 */
+  recovered: number
+  /** 改名成功但没对上通话记录（方向/号码沿用旧值） */
+  unmatched: number
+  /** 认不出 callId 的文件（原地保留，不移动） */
+  unrecognized: number
+  /** 内容重复、移入 _duplicates 的文件 */
+  duplicates: number
+  /** 索引里标记为文件缺失的条目 */
+  missing: number
+  dryRun: boolean
+  items: RepairItem[]
+}
+
+export interface RepairDeps {
+  /** 通话记录来源；默认读本机 CallHistory */
+  callLog?: () => CallLogRow[]
+  /** 只算不动盘（用于先看报告） */
+  dryRun?: boolean
+}
+
+/** 文件名/索引里取时间（yyyy-MM-dd HH:mm:ss）。 */
+function parseStartTime(s: string | undefined): Date | undefined {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2}):(\d{2})/.exec(String(s ?? ''))
+  if (m === null) return undefined
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]))
+  return Number.isNaN(d.getTime()) ? undefined : d
+}
+
+/**
+ * 全库维护：补元数据、统一命名、恢复 _orphans、去重。
+ * 只移动不删除：重复文件进 `_duplicates/`，认不出的原地保留。
+ */
+export function repairLibrary(store: CallRecStore, recordingsDir: string, deps: RepairDeps = {}): RepairReport {
+  const dryRun = deps.dryRun === true
+  const calls = (deps.callLog ?? loadCallLog)()
+  const legacyRows = readLegacyRows(recordingsDir)
+  const transcriptIds = readTranscriptIds(recordingsDir)
+  const records = store.list()
+  const id8Map = buildId8Map({ index: records, transcriptIds, legacy: legacyRows })
+  const byPath = new Map<string, (typeof records)[number]>()
+  const byId8 = new Map<string, (typeof records)[number]>()
+  for (const r of records) {
+    if (r.file) byPath.set(pathKey(r.file), r)
+    if (isCallId(r.id)) byId8.set(r.id.slice(-8).toLowerCase(), r)
+  }
+
+  const files = collectWavs(recordingsDir)
+  const used = new Set<string>()
+  const claimedDest = new Set<string>()
+  /** 同一 id 的多个文件副本：第一个决定目标，其余判重，绝不再改名 */
+  const processed = new Map<string, string>()
+  const report: RepairReport = {
+    total: files.length, renamed: 0, recovered: 0, unmatched: 0,
+    unrecognized: 0, duplicates: 0, missing: 0, dryRun, items: [],
+  }
+  const orphansDir = join(recordingsDir, ORPHANS_DIR)
+  const duplicatesDir = join(recordingsDir, DUPLICATES_DIR)
+  /** 给重复文件找一个不覆盖已有文件的落点 */
+  const dupTarget = (file: string): string => {
+    ensureDir(duplicatesDir)
+    const base = basename(file)
+    let p = join(duplicatesDir, base)
+    let i = 1
+    while (existsSync(p)) {
+      p = join(duplicatesDir, base.replace(/(\.wav)$/i, `-${i}$1`))
+      i += 1
+    }
+    return p
+  }
+  /** 重复文件被移走后，索引必须指向保留下来的那一份，不能悬空 */
+  const pointIndexTo = (id: string, path: string): void => {
+    if (dryRun) return
+    const cur = store.get(id)
+    if (cur === undefined) return
+    if (pathKey(cur.file) === pathKey(path)) return
+    store.upsert({ ...cur, file: path, size: existsSync(path) ? statSync(path).size : cur.size, missing: false })
+  }
+
+  for (const file of files) {
+    const inOrphans = pathKey(dirname(file)) === pathKey(orphansDir)
+    const parsed = parseRecordingName(file)
+    // 先按文件名尾号认 id，才能识别「同一录音的两个副本」
+    const parsedId = parsed === undefined ? '' : (id8Map.get(parsed.id8) ?? '')
+    const priorTarget = parsedId === '' ? undefined : processed.get(parsedId)
+    if (priorTarget !== undefined) {
+      if (pathKey(priorTarget) === pathKey(file)) continue
+      report.duplicates += 1
+      if (!dryRun) moveFile(file, dupTarget(file))
+      pointIndexTo(parsedId, priorTarget)
+      report.items.push({ file, id: parsedId, action: 'duplicate', to: priorTarget })
+      continue
+    }
+
+    const rec = byPath.get(pathKey(file))
+      ?? (parsed === undefined ? undefined : byId8.get(parsed.id8))
+    const legacy: LegacyRow | undefined = legacyRows.find((x) =>
+      (rec !== undefined && x.id === rec.id) || (parsed !== undefined && x.id.slice(-8).toLowerCase() === parsed.id8))
+
+    let id = ''
+    if (rec !== undefined && rec.id !== '') id = rec.id
+    else if (parsed !== undefined) id = id8Map.get(parsed.id8) ?? ''
+    else if (legacy !== undefined) id = legacy.id
+    // 认不出归属的文件（既没有 callId，也不是本库命名格式）：只收录索引，原地不动
+    if (id === '' || (!isCallId(id) && parsed === undefined)) {
+      report.unrecognized += 1
+      report.items.push({ file, id: id === '' ? undefined : id, action: 'unrecognized' })
+      continue
+    }
+
+    const wav = readAudioMeta(file)
+    const duration = wav.duration > 0 ? wav.duration : (rec?.duration ?? parsed?.duration ?? 0)
+    const baseDate = timeFromCallId(id)
+      ?? parseStartTime(rec?.startTime)
+      ?? (parsed === undefined ? undefined : dateFromName(parsed))
+      ?? new Date(statSync(file).mtimeMs)
+    const baseTs = baseDate.getTime()
+
+    let ts = baseTs
+    let direction: Direction = '未知'
+    let number = ''
+    let contact = ''
+    let delta: number | undefined
+    const hit = duration > 0 ? matchCallLog(baseTs, duration, calls, used) : undefined
+    if (hit !== undefined) {
+      ts = hit.row.ts
+      direction = hit.row.outgoing ? '呼出' : '呼入'
+      number = normalizeNumber(hit.row.number)
+      contact = hit.row.contact || rec?.contact || legacy?.contact || ''
+      delta = hit.deltaSec
+      used.add(hit.row.key)
+    } else {
+      // 对不上通话记录时沿用已有信息，绝不清空成「未知」
+      direction = rec?.callType === '呼入' || rec?.callType === '呼出'
+        ? rec.callType
+        : (parsed?.direction ?? (legacy?.callType === '呼入' || legacy?.callType === '呼出' ? legacy.callType : '未知'))
+      number = rec?.fullNumber || rec?.callerNo || parsed?.number || legacy?.fullNumber || ''
+      contact = rec?.contact ?? legacy?.contact ?? ''
+      report.unmatched += 1
+    }
+
+    const start = new Date(ts)
+    const destDir = join(recordingsDir, monthDir(start))
+    const dest = join(destDir, buildRecordingName({ start, direction, number, duration, id8: idTail(id) }))
+
+    // 目标名已被本次处理占用 → 内容重复
+    if (claimedDest.has(pathKey(dest)) && pathKey(dest) !== pathKey(file)) {
+      report.duplicates += 1
+      const dupDest = dupTarget(file)
+      if (!dryRun) moveFile(file, dupDest)
+      pointIndexTo(id, dest)
+      report.items.push({ file, id, action: 'duplicate', to: dupDest })
+      continue
+    }
+    claimedDest.add(pathKey(dest))
+
+    processed.set(id, dest)
+    const samePlace = pathKey(dest) === pathKey(file)
+    if (!samePlace) {
+      if (!dryRun) {
+        ensureDir(destDir)
+        if (existsSync(dest)) {
+          // 目标已存在：同名不同大小才备份，否则算重复
+          if (statSync(dest).size === statSync(file).size) {
+            report.duplicates += 1
+            const dupDest = dupTarget(file)
+            moveFile(file, dupDest)
+            pointIndexTo(id, dest)
+            report.items.push({ file, id, action: 'duplicate', to: dupDest })
+            continue
+          }
+          moveFile(dest, dupTarget(dest))
+        }
+        moveFile(file, dest)
       }
-    } catch { /* 目录不可读 */ }
-  }
-  walk(dir)
-  return out
-}
+      report.renamed += 1
+      if (inOrphans) report.recovered += 1
+    }
 
-function runShell(cmd: string): Promise<{ code: number | null; text: string }> {
-  return new Promise((resolve) => {
-    const child = spawn('/bin/zsh', ['-lc', cmd], { stdio: ['ignore', 'pipe', 'pipe'] })
-    let text = ''
-    child.stdout.on('data', (b: Buffer) => { text += b.toString('utf8') })
-    child.stderr.on('data', (b: Buffer) => { text += b.toString('utf8') })
-    const timer = setTimeout(() => child.kill('SIGKILL'), 5 * 60 * 1000)
-    child.on('close', (code) => { clearTimeout(timer); resolve({ code, text }) })
-    child.on('error', (e) => { clearTimeout(timer); resolve({ code: -1, text: e.message }) })
-  })
+    if (!dryRun) {
+      store.upsert({
+        id,
+        startTime: formatDateTime(start),
+        callType: direction === '未知' ? '' : direction,
+        callerNo: number,
+        calledNo: '',
+        duration: Math.round(duration),
+        file: dest,
+        size: statSync(dest).size,
+        sha256: rec?.sha256 !== undefined && rec.sha256 !== '' && rec.size === statSync(dest).size
+          ? rec.sha256
+          : sha256File(dest),
+        kind: rec?.kind ?? 'call',
+        fullNumber: number,
+        contact: contact === '' ? undefined : contact,
+        createdAt: rec?.createdAt ?? new Date().toISOString(),
+        asr: rec?.asr ?? 'none',
+        title: rec?.title,
+        note: rec?.note,
+        caseId: rec?.caseId,
+        caseName: rec?.caseName,
+        hasSummary: rec?.hasSummary,
+        todoCount: rec?.todoCount,
+        matchStatus: hit === undefined ? 'unmatched' : 'matched',
+        matchDelta: delta,
+        // 维护只补元数据，不改来源归属（viaim 同步进来的不能被打回 local）
+        source: rec?.source ?? (isCallId(id) ? 'yunxi' : 'local'),
+      })
+    }
+
+    report.items.push({
+      file, id, action: dryRun ? 'planned' : (samePlace ? 'kept' : (inOrphans ? 'recovered' : 'renamed')),
+      from: file, to: dest,
+      startTime: formatDateTime(start),
+      callType: direction,
+      number,
+      duration: Math.round(duration),
+    })
+  }
+
+  report.missing = records.filter((r) => r.missing === true).length
+  return report
 }

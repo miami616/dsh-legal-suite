@@ -23,7 +23,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const callrecApi = {
   getConfig: () =>
-    request<{ recordingsDir: string; cloudUrl: string; cloudModel: string; cloudKeyMasked: string; hasCloudKey: boolean }>(
+    request<{ recordingsDir: string; cloudUrl: string; cloudModel: string; cloudKeyMasked: string; hasCloudKey: boolean; asrPrefer?: 'local' | 'cloud' }>(
       'api/agentlex-callrec/config',
     ),
   saveConfig: (body: Record<string, string>) =>
@@ -37,7 +37,18 @@ export const callrecApi = {
       `api/agentlex-callrec/search?q=${encodeURIComponent(q)}`,
     ),
   list: () => request<CallRecording[]>('api/agentlex-callrec/list'),
-  rescan: () => request<{ added: number; total: number; queued?: number }>('api/agentlex-callrec/rescan', { method: 'POST', body: '{}' }),
+  rescan: () => request<{ added: number; total: number; queued: number }>('api/agentlex-callrec/rescan', { method: 'POST', body: '{}' }),
+  /** 一键同步讯飞（viaim）耳机录音：拉列表 → 下载 → 入库，逐字稿用讯飞已生成的。 */
+  viaimSync: (opts?: { limit?: number; kinds?: string; force?: boolean }) =>
+    request<{ ok: boolean; found: number; ingested: number; skipped: number; failed: number; watermark?: string; error?: string }>(
+      'api/agentlex-callrec/viaim-sync',
+      { method: 'POST', body: JSON.stringify(opts ?? {}) },
+    ),
+  repair: (dryRun = false) =>
+    request<{ total: number; renamed: number; recovered: number; unmatched: number; unrecognized: number; duplicates: number; missing: number; dryRun: boolean }>(
+      'api/agentlex-callrec/repair',
+      { method: 'POST', body: JSON.stringify({ dryRun }) },
+    ),
   setDir: (dir: string) =>
     request<{ recordingsDir: string; total: number; queued?: number }>('api/agentlex-callrec/set-dir', {
       method: 'POST',
@@ -51,11 +62,6 @@ export const callrecApi = {
   audioUrl: (id: string) => `/api/agentlex-callrec/audio?id=${encodeURIComponent(id)}`,
   transcribe: (id: string) =>
     request<{ running: boolean }>('api/agentlex-callrec/transcribe', { method: 'POST', body: JSON.stringify({ id }) }),
-  yunxiAsr: (id: string) =>
-    request<{ segments: number; length: number }>('api/agentlex-callrec/yunxi-asr', {
-      method: 'POST',
-      body: JSON.stringify({ id }),
-    }),
   cloudAsr: (id: string) =>
     request<{ length: number }>('api/agentlex-callrec/cloud-asr', { method: 'POST', body: JSON.stringify({ id }) }),
   toggleTodo: (id: string, index: number, done: boolean) =>
@@ -64,6 +70,16 @@ export const callrecApi = {
       body: JSON.stringify({ id, index, done }),
     }),
   detail: (id: string) => request<CallDetail>(`api/agentlex-callrec/detail?id=${encodeURIComponent(id)}`),
+  deleteOne: (id: string) =>
+    request<{ trashed: boolean; path: string }>('api/agentlex-callrec/delete', { method: 'POST', body: JSON.stringify({ id }) }),
+  restore: (id: string) =>
+    request<{ restored: boolean; file: string }>('api/agentlex-callrec/restore', { method: 'POST', body: JSON.stringify({ id }) }),
+  update: (id: string, patch: { title?: string; contact?: string; note?: string; caseId?: string; caseName?: string }) =>
+    request<{ updated: boolean }>('api/agentlex-callrec/update', { method: 'POST', body: JSON.stringify({ id, ...patch }) }),
+  cases: () =>
+    request<Array<{ id: string; name: string; kind: 'case' | 'project' }>>('api/agentlex-callrec/cases'),
+  exportIds: (ids: string[]) =>
+    request<{ dir: string; count: number }>('api/agentlex-callrec/export', { method: 'POST', body: JSON.stringify({ ids }) }),
   summary: (id: string) =>
     request<{ running: boolean }>('api/agentlex-callrec/summary', { method: 'POST', body: JSON.stringify({ id }) }),
   todosToTask: (id: string, items?: string[]) =>

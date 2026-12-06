@@ -4,23 +4,24 @@
  * 数据源只有一处：本地磁盘上已下载的录音文件（目录可配置）。是否登录过
  * 云犀、云犀是否可用，都不影响本域工作。
  *
- * 云犀的登录与下载**不随本插件分发**（见 README「为什么不含云犀登录」），
- * 由本机的采集脚本负责落盘；本插件只做：索引、播放、本地转写、本地提炼、
- * 待办转任务。
+ * 云犀的登录与下载**本插件完全不参与**：用户自己在浏览器里通过官方页面下载，
+ * 插件只处理落盘后的本地文件——索引、播放、本地转写、本地提炼、待办转任务。
  *
  * 前缀 /api/agentlex-callrec：
  *   GET  status / list / detail / audio
- *   POST rescan / transcribe / summary / todos-to-task
+ *   POST rescan / transcribe / summary / todos-to-task / viaim-sync
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { spawn, spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, extname, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { ApiResponse, CallDetail, CallRecStatus, CallRecording } from './store/types.ts'
+import { buildRecordingName, formatDateTime, idTail, monthDir, type Direction } from './core.ts'
 import type { CallRecStore } from './store/callrec-store.ts'
+import { syncViaim, viaimAvailability, type ViaimKind } from './viaim.ts'
 
 export interface RouteDeps {
   store: CallRecStore
@@ -32,8 +33,6 @@ export interface RouteDeps {
   taskApi?: (path: string, body: unknown) => Promise<unknown>
   /** 识别通道，仅用于页面展示 */
   asrProvider?: 'dsh' | 'whisper'
-  /** 本地云犀转写命令，{id} 占位 */
-  asrCommand?: string
   /** 云端 ASR 配置 */
   cloudAsr?: { url: string; key: string; model: string }
   /** 首选识别来源 */
@@ -98,6 +97,26 @@ function normTodos(raw: unknown): Array<{ text: string; done: boolean }> {
   }).filter((t) => t.text !== '')
 }
 
+/** 音频 MIME（会议录音是 m4a 等，不能一律 audio/wav）。 */
+const AUDIO_MIME: Record<string, string> = {
+  '.wav': 'audio/wav', '.m4a': 'audio/mp4', '.mp3': 'audio/mpeg', '.aac': 'audio/aac',
+  '.amr': 'audio/amr', '.ogg': 'audio/ogg', '.flac': 'audio/flac',
+}
+const mimeOf = (file: string): string => AUDIO_MIME[extname(file).toLowerCase()] ?? 'application/octet-stream'
+
+/** 本地识别前统一转 16k 单声道 wav（m4a/mp3/amr 等先转码）。 */
+function asrInput(file: string): { path: string; cleanup: () => void } {
+  if (/\.wav$/i.test(file)) return { path: file, cleanup: () => { /* 原文件不动 */ } }
+  const dir = mkdtempSync(join(tmpdir(), 'callrec-asr-'))
+  const out = join(dir, 'a.wav')
+  const r = spawnSync('ffmpeg', ['-y', '-loglevel', 'error', '-i', file, '-ac', '1', '-ar', '16000', out], { timeout: 5 * 60 * 1000 })
+  if (r.status !== 0) {
+    rmSync(dir, { recursive: true, force: true })
+    throw new Error('音频转码失败（m4a/mp3 → wav）')
+  }
+  return { path: out, cleanup: () => rmSync(dir, { recursive: true, force: true }) }
+}
+
 /** 读 wav 时长（秒），失败返回 0。 */
 function wavDurationSeconds(file: string): number {
   try {
@@ -108,10 +127,14 @@ function wavDurationSeconds(file: string): number {
   } catch { return 0 }
 }
 
+/** 进程级锁：必须跨 surface 共享，否则重挂载后同一录音会被跑第二遍（云端重复计费）。 */
+const inflight = new Set<string>()
+/** 进程级流水线锁，同上。 */
+let pipelineRunning = false
+
 export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
   const { store } = deps
   const disposers: Array<() => void> = []
-  const inflight = new Set<string>()
 
   const route = (
     path: string,
@@ -140,10 +163,10 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
     const status: CallRecStatus = {
       logged: false,
       asrPrefer: currentPrefer(),
-      asrCloudEnabled: (deps.asrCommand ?? '').trim() !== '',
       cloudApiEnabled: (deps.cloudAsr?.url ?? '').trim() !== '',
       lastSyncAt: store.lastSyncAt(),
       count: store.list().length,
+      missing: store.list().filter((r) => r.missing === true).length,
       recordingsDir: store.recordingsDir,
       asrProvider: deps.asrProvider,
     }
@@ -188,12 +211,46 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
   })
 
   route('/api/agentlex-callrec/rescan', async (_d, _b, _r, res) => {
-    const added = store.rescan()
+    const report = store.reconcile()
     store.markSync()
     // 新落盘的录音自动进流水线（转写 → 提炼），不需要人点
     const todo = pending()
     if (todo.length > 0) void pipeline(todo)
-    ok(res, { added, total: store.list().length, queued: todo.length })
+    ok(res, { added: report.added, total: store.list().length, queued: todo.length, report })
+  })
+
+  /**
+   * 一键同步讯飞（viaim）耳机录音。
+   *
+   * 手动触发，不做定时轮询：viaim 的 CLI 没有 watch/webhook，拉取是唯一方式。
+   * 逐字稿用讯飞云端已经生成的那份，本地不再跑 ASR。
+   */
+  route('/api/agentlex-callrec/viaim-sync', async (d, b, _r, res) => {
+    const avail = await viaimAvailability()
+    if (!avail.installed) {
+      fail(res, new Error('没找到 viaim-cli。按官方方式安装后（装在 ~/.local/bin）再试。'))
+      return
+    }
+    if (!avail.loggedIn) {
+      fail(res, new Error('viaim-cli 未登录，先在终端执行 viaim-cli auth login 或 auth sms 登录。'))
+      return
+    }
+    const limitRaw = Number(b.limit ?? d.limit ?? 20)
+    const limit = Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(Math.floor(limitRaw), 100) : 20
+    const kindsRaw = String(b.kinds ?? d.kinds ?? '').trim()
+    const kinds = kindsRaw === ''
+      ? undefined
+      : kindsRaw.split(',').map((x) => x.trim())
+        .filter((x) => x === 'call' || x === 'live' || x === 'media') as ViaimKind[]
+    const report = await syncViaim(store, { store, recordingsDir: store.recordingsDir }, {
+      limit,
+      force: b.force === true,
+      kinds: kinds !== undefined && kinds.length > 0 ? kinds : undefined,
+    })
+    // 新入库的若有缺纪要的，交给既有流水线兜底
+    const todo = pending()
+    if (todo.length > 0) void pipeline(todo)
+    ok(res, report)
   })
 
   /** 配置读写：GET 读（key 只回掩码），POST 存（写 cloud-asr.json + 目录）。 */
@@ -245,7 +302,7 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
   route('/api/agentlex-callrec/audio', async (d, _b, req, res) => {
     const rec = store.get(String(d.id ?? ''))
     if (rec === undefined || !existsSync(rec.file)) {
-      sendJson(res, 404, { success: false, error: '录音文件不存在' })
+      sendJson(res, 404, { success: false, error: rec === undefined ? '没有这条录音' : '录音文件已不在原位置（可在维护里恢复）' })
       return
     }
     const buf = readFileSync(rec.file)
@@ -257,7 +314,7 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
       const end = endStr !== undefined && endStr !== '' ? Number.parseInt(endStr, 10) : total - 1
       const safeEnd = Math.min(Number.isFinite(end) ? end : total - 1, total - 1)
       res.writeHead(206, {
-        'content-type': 'audio/wav',
+        'content-type': mimeOf(rec.file),
         'content-length': String(safeEnd - start + 1),
         'content-range': `bytes ${start}-${safeEnd}/${total}`,
         'accept-ranges': 'bytes',
@@ -265,7 +322,7 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
       res.end(buf.subarray(start, safeEnd + 1))
       return
     }
-    res.writeHead(200, { 'content-type': 'audio/wav', 'content-length': String(total), 'accept-ranges': 'bytes' })
+    res.writeHead(200, { 'content-type': mimeOf(rec.file), 'content-length': String(total), 'accept-ranges': 'bytes' })
     res.end(buf)
   })
 
@@ -280,8 +337,9 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
     store.saveDetail({ ...store.detail(id), id, asrStatus: 'running' })
     rec.asr = 'running'
     store.upsert(rec)
+    const input = asrInput(rec.file)
     try {
-      const text = await deps.transcribe(rec.file, 'zh')
+      const text = await deps.transcribe(input.path, 'zh')
       store.saveDetail({
         ...store.detail(id), id, asrStatus: 'done', transcript: text, error: '',
         asrSource: `本地 · ${deps.localAsrName ?? 'funasr'}`,
@@ -293,7 +351,7 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
       rec.asr = 'failed'
       store.upsert(rec)
       throw e
-    } finally { inflight.delete(key) }
+    } finally { input.cleanup(); inflight.delete(key) }
   }
 
   const runAsr = (id: string): void => { void doAsr(id).catch(() => {}) }
@@ -363,8 +421,18 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
     return deps.asrPrefer === 'cloud'
   }
 
+  /** 收集需要自动处理的录音：没转写、或转写完但还没纪要；文件缺失的跳过。 */
+  const pending = (): string[] => store.list()
+    .filter((r) => {
+      if (r.missing === true) return false
+      const d = store.detail(r.id)
+      if (d.asrStatus === 'running' || d.sumStatus === 'running') return false
+      if ((d.transcript ?? '').trim() === '') return true
+      return (d.summary ?? '').trim() === ''
+    })
+    .map((r) => r.id)
+
   /** 串行自动流水线：转写 → 提炼。避免多条大音频同时抢 CPU。 */
-  let pipelineRunning = false
   const pipeline = async (ids: string[]): Promise<void> => {
     if (pipelineRunning) return
     pipelineRunning = true
@@ -372,8 +440,24 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
       for (const id of ids) {
         try {
           const rec0 = store.get(id)
+          const d0 = store.detail(id)
+          const fresh = (): boolean => {
+            const at = d0.updatedAt === undefined ? 0 : new Date(d0.updatedAt).getTime()
+            return Number.isFinite(at) && Date.now() - at < 30 * 60 * 1000
+          }
+          // 已经有逐字稿的（典型是讯飞耳机在云端转好的那份）绝不重跑 ASR：
+          // 既白烧算力，又会把来源里质量更好的文本覆盖掉，还会改掉 asrSource。
+          // 这里只补纪要。要强制重转请走「转写」按钮，那是显式动作。
+          if ((d0.transcript ?? '').trim() !== '') {
+            await doSummary(id)
+            continue
+          }
           const preferCloud = cloudPreferred() && rec0 !== undefined
+            && !inflight.has(`cloud:${id}`)
+            && !(d0.asrStatus === 'running' && fresh())
           if (preferCloud && rec0 !== undefined) {
+            inflight.add(`cloud:${id}`)
+            store.saveDetail({ ...d0, id, asrStatus: 'running', error: '' })
             try {
               const t = await cloudTranscript(rec0)
               store.saveDetail({ ...store.detail(id), id, asrStatus: 'done', transcript: t, asrSource: `云端 · ${cloudModelName()}`, error: '' })
@@ -381,6 +465,8 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
               store.upsert(rec0)
             } catch {
               await doAsr(id)   // 云端失败回退本地
+            } finally {
+              inflight.delete(`cloud:${id}`)
             }
           } else {
             await doAsr(id)
@@ -390,63 +476,6 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
       }
     } finally { pipelineRunning = false }
   }
-
-  /** 收集需要自动处理的录音：没转写、或转写完但还没纪要。 */
-  const pending = (): string[] => store.list()
-    .filter((r) => {
-      const d = store.detail(r.id)
-      if (d.asrStatus === 'running' || d.sumStatus === 'running') return false
-      if ((d.transcript ?? '').trim() === '') return true
-      return (d.summary ?? '').trim() === ''
-    })
-    .map((r) => r.id)
-
-  route('/api/agentlex-callrec/summary', async (d, b, _r, res) => {
-    const id = String(d.id ?? b.id ?? '')
-    if (store.get(id) === undefined) throw new Error('没有这条录音')
-    const detail: CallDetail = store.detail(id)
-    if ((detail.transcript ?? '').trim() === '') throw new Error('先做转写，再提炼纪要')
-    if (!inflight.has(`sum:${id}`)) runSummary(id)
-    ok(res, { running: true })
-  })
-
-  /**
-   * 单条云犀转写：调用本地脚本让平台转写（消耗云转写额度），
-   * 结果写回本地详情，覆盖本机识别结果。
-   */
-  route('/api/agentlex-callrec/yunxi-asr', async (d, b, _r, res) => {
-    const id = String(d.id ?? b.id ?? '')
-    const rec = store.get(id)
-    if (rec === undefined) throw new Error('没有这条录音')
-    const tpl = (deps.asrCommand ?? '').trim()
-    if (tpl === '') throw new Error('未配置云犀转写命令')
-    if (inflight.has(`casr:${id}`)) throw new Error('这条录音的云犀转写还在进行中')
-    inflight.add(`casr:${id}`)
-    try {
-      const cmd = tpl.replace('{id}', id)
-      const out = await new Promise<string>((resolve, reject) => {
-        const child = spawn('/bin/zsh', ['-lc', cmd], { stdio: ['ignore', 'pipe', 'pipe'] })
-        let text = ''
-        child.stdout.on('data', (b: Buffer) => { text += b.toString('utf8') })
-        child.stderr.on('data', (b: Buffer) => { text += b.toString('utf8') })
-        const timer = setTimeout(() => { child.kill('SIGKILL') }, 8 * 60 * 1000)
-        child.on('close', () => { clearTimeout(timer); resolve(text) })
-        child.on('error', (e) => { clearTimeout(timer); reject(e) })
-      })
-      const lines = out.trim().split('\n').filter((l) => l.trim().startsWith('{'))
-      const last = lines.length > 0 ? lines[lines.length - 1] : ''
-      let parsed: { ok?: boolean; text?: string; error?: string; segments?: number } = {}
-      try { parsed = JSON.parse(last) as typeof parsed } catch { throw new Error(`云犀转写返回异常：${out.slice(-200)}`) }
-      if (parsed.ok !== true || typeof parsed.text !== 'string') throw new Error(parsed.error ?? '云犀转写失败')
-      const detail = store.detail(id)
-      store.saveDetail({ ...detail, id, asrStatus: 'done', transcript: parsed.text, error: '' })
-      rec.asr = 'done'
-      store.upsert(rec)
-      ok(res, { segments: parsed.segments ?? 0, length: parsed.text.length })
-    } finally {
-      inflight.delete(`casr:${id}`)
-    }
-  })
 
   /** 云端识别一段录音，返回文本（千问 3.x 走原生接口，可开说话人分离）。 */
   const cloudTranscript = async (rec: CallRecording): Promise<string> => {
@@ -550,12 +579,81 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
     const id = String(d.id ?? b.id ?? '')
     const rec = store.get(id)
     if (rec === undefined) throw new Error('没有这条录音')
-    const transcript = await cloudTranscript(rec)
-    const detail = store.detail(id)
-    store.saveDetail({ ...detail, id, asrStatus: 'done', transcript, asrSource: `云端 · ${cloudModelName()}`, error: '' })
-    rec.asr = 'done'
+    // 幂等：同一条录音的云端识别在跑时，重复点击直接返回，不再发第二次请求
+    if (inflight.has(`cloud:${id}`)) { ok(res, { running: true, length: 0 }); return }
+    inflight.add(`cloud:${id}`)
+    const before = store.detail(id)
+    store.saveDetail({ ...before, id, asrStatus: 'running', error: '' })
+    rec.asr = 'running'
     store.upsert(rec)
-    ok(res, { length: transcript.length })
+    try {
+      const transcript = await cloudTranscript(rec)
+      const detail = store.detail(id)
+      store.saveDetail({ ...detail, id, asrStatus: 'done', transcript, asrSource: `云端 · ${cloudModelName()}`, error: '' })
+      rec.asr = 'done'
+      store.upsert(rec)
+      ok(res, { length: transcript.length })
+    } finally {
+      inflight.delete(`cloud:${id}`)
+    }
+  })
+
+  /** 全库维护：去重、补元数据、统一命名（只移动不删除）。 */
+  route('/api/agentlex-callrec/repair', async (d, b, _r, res) => {
+    const { repairLibrary } = await import('./ingest.ts')
+    const dryRun = b.dryRun === true || d.dryRun === 'true'
+    const report = repairLibrary(store, store.recordingsDir, { dryRun })
+    ok(res, report)
+  })
+
+  /* ---------------- 库管理：删除 / 恢复 / 编辑 / 挂案件 / 导出 ---------------- */
+
+  route('/api/agentlex-callrec/delete', async (d, b, _r, res) => {
+    const { trashRecording } = await import('./manage.ts')
+    ok(res, trashRecording(store, String(d.id ?? b.id ?? '')))
+  })
+
+  route('/api/agentlex-callrec/restore', async (d, b, _r, res) => {
+    const { restoreRecording } = await import('./manage.ts')
+    ok(res, restoreRecording(store, String(d.id ?? b.id ?? '')))
+  })
+
+  route('/api/agentlex-callrec/update', async (d, b, _r, res) => {
+    const { updateRecording } = await import('./manage.ts')
+    const pick = (k: string): string | undefined => {
+      const v = b[k] ?? d[k]
+      return typeof v === 'string' ? v : undefined
+    }
+    const rec = updateRecording(store, String(d.id ?? b.id ?? ''), {
+      title: pick('title'), contact: pick('contact'), note: pick('note'),
+      caseId: pick('caseId'), caseName: pick('caseName'),
+    })
+    ok(res, { updated: true, title: rec.title, contact: rec.contact, note: rec.note, caseId: rec.caseId, caseName: rec.caseName })
+  })
+
+  /** 可挂靠的案件 / 非诉项目清单。 */
+  route('/api/agentlex-callrec/cases', async (_d, _b, _r, res) => {
+    try {
+      const port = ctx.webServer.port
+      const r = await fetch(`http://127.0.0.1:${port}/api/agentlex/read`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}',
+      })
+      const j = await r.json() as { data?: { cases?: Array<Record<string, unknown>>; projects?: Array<Record<string, unknown>> } }
+      const cases = (j.data?.cases ?? [])
+        .map((c) => ({ id: String(c.id ?? ''), name: String(c.name ?? c.title ?? ''), kind: 'case' }))
+        .filter((x) => x.id !== '')
+      const projects = (j.data?.projects ?? [])
+        .map((p) => ({ id: String(p.id ?? ''), name: String(p.name ?? p.title ?? ''), kind: 'project' }))
+        .filter((x) => x.id !== '')
+      ok(res, [...cases, ...projects])
+    } catch { ok(res, []) }
+  })
+
+  route('/api/agentlex-callrec/export', async (d, b, _r, res) => {
+    const { exportRecordings } = await import('./manage.ts')
+    const raw = Array.isArray(b.ids) ? b.ids : (typeof d.ids === 'string' && d.ids !== '' ? d.ids.split(',') : [])
+    const ids = raw.map((x) => String(x)).filter((x) => x !== '')
+    ok(res, exportRecordings(store, ids))
   })
 
   route('/api/agentlex-callrec/detail', async (d, _b, _r, res) => {

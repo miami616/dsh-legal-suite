@@ -61,22 +61,49 @@ html[data-color-scheme="dark"] [data-agentlex-callrec-root] {
   font-size: 13px;
 }
 
-/* ── 工具条 ── */
+/* ── 工具条：拆成主/次两层。主行只放「找什么 + 干什么」，
+      次要操作收进第二行，避免一横排挤九个控件。 ── */
 [data-agentlex-callrec-root] .cr-toolbar {
   flex: none;
   display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 0 2px 14px;
-  margin-bottom: 18px;
+  flex-direction: column;
+  gap: 9px;
+  padding: 0 2px 12px;
+  margin-bottom: 16px;
   border-bottom: 1px solid var(--cr-border);
 }
-[data-agentlex-callrec-root] .cr-search {
-  flex: 0 1 260px; height: 30px; padding: 0 11px; font-size: 12.5px;
-  border: 1px solid var(--cr-border); border-radius: 8px;
-  background: var(--cr-bg-soft); color: var(--cr-fg); outline: none;
+[data-agentlex-callrec-root] .cr-toolbar-top {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
 }
-[data-agentlex-callrec-root] .cr-search:focus { border-color: var(--cr-accent); background: var(--cr-bg); }
+[data-agentlex-callrec-root] .cr-toolbar-sub {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 26px;
+  flex-wrap: wrap;
+}
+[data-agentlex-callrec-root] .cr-search {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 32px;
+  padding: 0 12px;
+  font-size: 13px;
+  border: 1px solid var(--cr-border);
+  border-radius: 9px;
+  background: var(--cr-bg-soft);
+  color: var(--cr-fg);
+  outline: none;
+  transition: border-color .15s ease, background .15s ease, box-shadow .15s ease;
+}
+[data-agentlex-callrec-root] .cr-search::placeholder { color: var(--cr-fg-subtle); }
+[data-agentlex-callrec-root] .cr-search:focus {
+  border-color: var(--cr-accent);
+  background: var(--cr-bg);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--cr-accent) 13%, transparent);
+}
 [data-agentlex-callrec-root] .cr-snippet {
   font-size: 11.5px; line-height: 1.6; color: var(--cr-fg-muted);
   margin-top: 4px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
@@ -85,14 +112,29 @@ html[data-color-scheme="dark"] [data-agentlex-callrec-root] {
   font-size: 12px;
   color: var(--cr-fg-subtle);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 [data-agentlex-callrec-root] .cr-stat b { color: var(--cr-fg); font-weight: 600; }
 [data-agentlex-callrec-root] .cr-grow { flex: 1; }
+/* 次要操作：默认无边框，只有 hover 才显形，视觉上退到背景里 */
+[data-agentlex-callrec-root] button.cr-btn.ghost {
+  height: 26px;
+  padding: 0 9px;
+  border-color: transparent;
+  background: transparent;
+  color: var(--cr-fg-muted);
+  font-size: 12px;
+}
+[data-agentlex-callrec-root] button.cr-btn.ghost:hover {
+  background: var(--cr-bg-soft);
+  color: var(--cr-fg);
+  border-color: transparent;
+}
 
 /* ── 两栏 ── */
 [data-agentlex-callrec-root] .cr-cols {
   display: grid;
-  grid-template-columns: 312px minmax(0, 1fr);
+  grid-template-columns: 340px minmax(0, 1fr);
   gap: var(--cr-gap);
   flex: 1 1 auto;
   min-height: 0;
@@ -114,14 +156,38 @@ html[data-color-scheme="dark"] [data-agentlex-callrec-root] {
 }
 
 /* ── 列表 ── */
+/* 分组头：滚动时钉在顶部，方便知道自己在哪个月 */
+[data-agentlex-callrec-root] .cr-group-head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  padding: 9px 16px 7px;
+  font-size: 11px;
+  font-weight: 650;
+  letter-spacing: .04em;
+  color: var(--cr-fg-subtle);
+  background: color-mix(in srgb, var(--cr-bg) 94%, transparent);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border-bottom: 1px solid color-mix(in srgb, var(--cr-border) 70%, transparent);
+}
+[data-agentlex-callrec-root] .cr-group-head em {
+  font-style: normal;
+  font-weight: 500;
+  letter-spacing: 0;
+  opacity: .7;
+}
 [data-agentlex-callrec-root] .cr-row {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  padding: 12px 16px;
+  gap: 4px;
+  padding: 10px 14px 11px;
   cursor: pointer;
-  border-bottom: 1px solid var(--cr-border);
-  transition: background .12s ease;
+  border-bottom: 1px solid color-mix(in srgb, var(--cr-border) 58%, transparent);
+  transition: background .15s ease;
 }
 [data-agentlex-callrec-root] .cr-row:last-child { border-bottom: 0; }
 [data-agentlex-callrec-root] .cr-row:hover { background: var(--cr-bg-soft); }
@@ -129,23 +195,55 @@ html[data-color-scheme="dark"] [data-agentlex-callrec-root] {
   background: var(--cr-accent-soft);
   box-shadow: inset 2px 0 0 var(--cr-accent);
 }
-[data-agentlex-callrec-root] .cr-row-main { display: flex; align-items: center; gap: 6px; min-width: 0; }
+/* 主行：名字 + 时长。只放这两样，其余全部下沉到副行 */
+[data-agentlex-callrec-root] .cr-row-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
 [data-agentlex-callrec-root] .cr-who {
+  flex: 1 1 auto;
+  min-width: 0;
   font-size: 13.5px;
   font-weight: 600;
   color: var(--cr-fg);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  min-width: 0;
 }
-[data-agentlex-callrec-root] .cr-row-sub {
-  display: flex;
-  gap: 10px;
+[data-agentlex-callrec-root] .cr-dur {
+  flex: none;
   font-size: 11.5px;
   color: var(--cr-fg-subtle);
   font-variant-numeric: tabular-nums;
 }
+/* 副行：来源 + 时间 + 关键状态，弱化处理 */
+[data-agentlex-callrec-root] .cr-row-sub {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 11.5px;
+  color: var(--cr-fg-subtle);
+  font-variant-numeric: tabular-nums;
+}
+[data-agentlex-callrec-root] .cr-row-sub > span { white-space: nowrap; }
+[data-agentlex-callrec-root] .cr-row-sub .cr-tag { padding: 0 5px; font-size: 10px; line-height: 1.6; }
+[data-agentlex-callrec-root] .cr-more {
+  display: block;
+  margin: 12px 14px 14px;
+  width: calc(100% - 28px);
+  height: 32px;
+  border: 1px dashed var(--cr-border);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--cr-fg-muted);
+  font-size: 12px;
+  cursor: pointer;
+  transition: background .15s ease, color .15s ease;
+}
+[data-agentlex-callrec-root] .cr-more:hover { background: var(--cr-bg-soft); color: var(--cr-fg); }
 [data-agentlex-callrec-root] .cr-tag {
   flex: none;
   font-size: 10.5px;
@@ -158,6 +256,15 @@ html[data-color-scheme="dark"] [data-agentlex-callrec-root] {
 }
 [data-agentlex-callrec-root] .cr-tag.ok { color: var(--cr-ok); border-color: color-mix(in srgb, var(--cr-ok) 32%, transparent); }
 [data-agentlex-callrec-root] .cr-tag.busy { color: var(--cr-accent); border-color: color-mix(in srgb, var(--cr-accent) 32%, transparent); }
+[data-agentlex-callrec-root] .cr-tag.warn { color: #c2740b; border-color: color-mix(in srgb, #c2740b 34%, transparent); }
+/* 详情里的「识别来源」是说明文字，不是渠道徽章，单独一个类，避免与 .cr-src 冲突 */
+[data-agentlex-callrec-root] .cr-src-note {
+  margin-left: 6px;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--cr-fg-subtle);
+  letter-spacing: 0;
+}
 
 /* ── 详情 ── */
 [data-agentlex-callrec-root] .cr-detail { padding: 22px 24px 28px; }
@@ -221,6 +328,53 @@ html[data-color-scheme="dark"] [data-agentlex-callrec-root] {
 
 /* ── 操作 ── */
 [data-agentlex-callrec-root] .cr-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+[data-agentlex-callrec-root] .cr-sel { margin-right: 2px; accent-color: var(--cr-accent); cursor: pointer; }
+[data-agentlex-callrec-root] .cr-kind-tag {
+  flex: none; font-size: 10.5px; line-height: 1; padding: 3px 6px; border-radius: 5px;
+  background: color-mix(in srgb, var(--cr-accent) 14%, transparent);
+  color: var(--cr-accent); letter-spacing: .02em;
+}
+[data-agentlex-callrec-root] .cr-kind-tag.is-meeting {
+  background: color-mix(in srgb, var(--cr-ok) 16%, transparent); color: var(--cr-ok);
+}
+/* ── 来源徽章：同一列表里要一眼分清录音是从哪来的 ── */
+[data-agentlex-callrec-root] .cr-src {
+  flex: none; font-size: 10px; line-height: 1; padding: 3px 6px; border-radius: 5px;
+  background: var(--cr-bg-soft); color: var(--cr-fg-muted);
+  border: 1px solid var(--cr-border); letter-spacing: .02em;
+}
+[data-agentlex-callrec-root] .cr-src-yunxi {
+  color: #2f6bd8; border-color: color-mix(in srgb, #2f6bd8 30%, transparent);
+  background: color-mix(in srgb, #2f6bd8 10%, transparent);
+}
+[data-agentlex-callrec-root] .cr-src-viaim {
+  color: #c85a1a; border-color: color-mix(in srgb, #c85a1a 30%, transparent);
+  background: color-mix(in srgb, #c85a1a 10%, transparent);
+}
+[data-agentlex-callrec-root] .cr-src-icloud {
+  color: #5a6b7d; border-color: color-mix(in srgb, #5a6b7d 30%, transparent);
+  background: color-mix(in srgb, #5a6b7d 10%, transparent);
+}
+[data-agentlex-callrec-root] .cr-src-auday {
+  color: #2f8f5b; border-color: color-mix(in srgb, #2f8f5b 30%, transparent);
+  background: color-mix(in srgb, #2f8f5b 10%, transparent);
+}
+[data-agentlex-callrec-root] .cr-edit {
+  display: grid; gap: 8px; padding: 12px; border-radius: 10px;
+  border: 1px solid var(--cr-border); background: var(--cr-bg-soft);
+}
+[data-agentlex-callrec-root] .cr-edit label {
+  display: grid; grid-template-columns: 72px 1fr; align-items: center; gap: 8px;
+  font-size: 12.5px; color: var(--cr-fg);
+}
+[data-agentlex-callrec-root] .cr-edit input,
+[data-agentlex-callrec-root] .cr-edit select {
+  height: 32px; border-radius: 8px; border: 1px solid var(--cr-border);
+  background: var(--cr-bg); color: var(--cr-fg); font-size: 12.5px; padding: 0 8px; min-width: 0;
+}
+[data-agentlex-callrec-root] .cr-edit-foot { display: flex; justify-content: flex-end; gap: 8px; }
+[data-agentlex-callrec-root] button.cr-btn.danger { color: #c0392b; border-color: color-mix(in srgb, #c0392b 34%, transparent); }
+[data-agentlex-callrec-root] button.cr-btn.danger:hover { background: color-mix(in srgb, #c0392b 10%, transparent); }
 [data-agentlex-callrec-root] button.cr-btn {
   appearance: none;
   border: 1px solid var(--cr-border);

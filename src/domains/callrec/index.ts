@@ -8,8 +8,8 @@
  *   · 待办可一键写入任务中心
  *   · 暴露 agent 工具 callrec_list / callrec_read
  *
- * ⚠ 云犀的登录与下载**不随本插件分发**：它依赖非公开接口与逆向得到的
- * 客户端加密参数，公开发布会放大法律与合规风险。采集留在本机脚本里。
+ * ⚠ 本插件**不访问云犀接口**：不登录、不下发下载请求、不复刻其前端加密。
+ * 录音由用户在浏览器里通过官方页面下载，插件只导入本地 wav 并做索引/转写/提炼。
  */
 import { spawn, spawnSync } from 'node:child_process'
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs'
@@ -24,7 +24,8 @@ import type {} from '@deepseek-ai/dsh-tools'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import type { JsonValue } from '@deepseek-ai/dsh-util-values'
 import z from '@deepseek-ai/schemastery'
-import { ingestLink } from './ingest.ts'
+import { ingestFile, ingestLink } from './ingest.ts'
+import { syncViaim, viaimAvailability, type ViaimKind } from './viaim.ts'
 import { createCallRecStore, resolveDataDir, resolveRecordingsDir } from './store/callrec-store.ts'
 import { makeRoutes, type RouteDeps } from './routes.ts'
 import { installSettingsSection } from '../../shared/settings-adapter.ts'
@@ -51,8 +52,6 @@ export interface Config {
   whisperModel?: string
   /** 收件目录：浏览器/微信下载的音频自动搬进录音目录（默认系统下载夹） */
   inboxDir?: string
-  /** 本地云犀转写命令，{id} 会被替换成 callId；留空则隐藏「云犀转写」 */
-  asrCommand?: string
   /** 云端 ASR（OpenAI 兼容 /audio/transcriptions），三项齐全才启用 */
   cloudAsrUrl?: string
   cloudAsrKey?: string
@@ -70,7 +69,6 @@ export const Config: z<Config> = z.object({
   recordingsDir: z.string().required(false),
   asrLanguage: z.string().default('zh'),
   whisperModel: z.string().default('large-v3'),
-  asrCommand: z.string().required(false),
   cloudAsrUrl: z.string().required(false),
   cloudAsrKey: z.string().required(false),
   cloudAsrModel: z.string().required(false),
@@ -100,6 +98,8 @@ interface DefaultModelLike {
 }
 
 let activeSurface: HostSurface | undefined
+/** 进程内只清理一次「上次被杀留下的 running」，避免设置变化时误伤正在跑的任务 */
+let bootRunningCleaned = false
 
 function disposeSurface(owner: object): void {
   if (activeSurface !== undefined && activeSurface.token === owner) {
@@ -197,7 +197,6 @@ function applyInner(ctx: Context, config: Config = {}): void {
     recordingsDir: current().recordingsDir,
     asrLanguage: current().asrLanguage ?? 'zh',
     whisperModel: current().whisperModel ?? 'large-v3',
-    asrCommand: (current().asrCommand ?? '').trim(),
     cloudAsrUrl: current().cloudAsrUrl,
     cloudAsrKey: current().cloudAsrKey,
     cloudAsrModel: current().cloudAsrModel,
@@ -222,13 +221,24 @@ function applyInner(ctx: Context, config: Config = {}): void {
         if (typeof m.recordingsDir === 'string' && m.recordingsDir !== '') recDir = m.recordingsDir
       }
     } catch { /* 用默认值 */ }
-    const store = createCallRecStore(
-      recDir,   // 索引/元数据/转写与录音同处一个目录
-      recDir,
-      '',  // 收件目录已取消：只认录音目录，不再从下载夹搬文件
-    )
-    store.seed()
-    store.rescan()
+    // 索引/转写跟录音同目录（唯一数据位置）；dataDir 只放目录指针与云端识别配置
+    const store = createCallRecStore(resolveDataDir(value.dataDir), recDir, '')
+    // 构造时已做过一次索引体检（修主键/修路径/收录新文件），这里不再重复扫盘
+    // 上次进程被杀留下的 running 不会自己结束，启动时清掉，否则自动流水线永远跳过它
+    if (!bootRunningCleaned) {
+      bootRunningCleaned = true
+      try {
+        for (const r of store.list()) {
+          const d = store.detail(r.id)
+          if (d.asrStatus === 'running') {
+            store.saveDetail({ ...d, asrStatus: 'failed', error: '上次识别被中断（DSH 重启），请重新点转写' })
+          }
+          if (d.sumStatus === 'running') {
+            store.saveDetail({ ...d, sumStatus: 'failed', error: '上次提炼被中断（DSH 重启）' })
+          }
+        }
+      } catch { /* 单条失败不影响挂载 */ }
+    }
 
     const speech = ctx.get('speechToText') as SpeechLike | undefined
     const llm = ctx.get('llm') as LlmLike | undefined
@@ -349,17 +359,39 @@ function applyInner(ctx: Context, config: Config = {}): void {
       return json
     }
 
-    // 挂载后延迟跑一次：把目录里已有的、还没转写/提炼的录音自动补上。
+    // 一次性库维护：新版本接管后跑一次「统一命名 + 恢复 _orphans + 去重」。
+    // 用 meta.json 里的 maintenanceVersion 记住已完成，之后每次启动不再动文件。
+    const MAINTENANCE_VERSION = 'callrec-naming-v2-contacts'
+    let repairTimer: ReturnType<typeof setTimeout> | undefined
+    let autoTimer: ReturnType<typeof setTimeout> | undefined
+    try {
+      if (store.maintenanceVersion() !== MAINTENANCE_VERSION) {
+        repairTimer = setTimeout(() => {
+          try {
+            const port = ctx.webServer.port
+            void fetch(`http://127.0.0.1:${port}/api/agentlex-callrec/repair`, {
+              method: 'POST', headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ dryRun: false }),
+            }).then(async (r) => {
+              const j = await r.json().catch(() => null) as { success?: boolean } | null
+              if (j?.success === true) store.markMaintenance(MAINTENANCE_VERSION)
+            }).catch(() => { /* 下次启动再试 */ })
+          } catch { /* fiber 已卸载，忽略 */ }
+        }, 6000)
+        repairTimer.unref?.()
+      }
+    } catch { repairTimer = undefined }
+
+    // 维护之后再跑自动流水线：把还没转写/提炼的录音自动补上。
     // 必须自己 try/catch 并随 surface 清理——fiber 卸载后再碰 ctx.webServer 会抛
     // 「cannot get required service in inactive context」把整个宿主带崩。
-    let autoTimer: ReturnType<typeof setTimeout> | undefined
     try {
       autoTimer = setTimeout(() => {
         try {
           const port = ctx.webServer.port
           void fetch(`http://127.0.0.1:${port}/api/agentlex-callrec/auto`, { method: 'POST' }).catch(() => {})
         } catch { /* fiber 已卸载，忽略 */ }
-      }, 8000)
+      }, 25000)
       autoTimer.unref?.()
     } catch { autoTimer = undefined }
 
@@ -371,11 +403,10 @@ function applyInner(ctx: Context, config: Config = {}): void {
       asrProvider: speech !== undefined ? 'dsh' : 'whisper',
       localAsrName: funasrReady ? 'funasr-sensevoice' : (speech !== undefined ? 'DSH 本地模型' : 'whisper'),
       asrPrefer: resolvePrefer(value),
-      asrCommand: value.asrCommand,
       cloudAsr: resolveCloudAsr(value),
     }
     const disposeRoutes = makeRoutes(ctx, deps)
-    const disposeTools = registerCallRecTools(ctx, store, store.recordingsDir)
+    const disposeTools = registerCallRecTools(ctx, store)
     const disposePrompt = ctx.systemPrompt.section({
       name: 'plugin:agentlex-callrec',
       order: 172,
@@ -385,6 +416,7 @@ function applyInner(ctx: Context, config: Config = {}): void {
       token,
       dispose: () => {
         if (autoTimer !== undefined) clearTimeout(autoTimer)
+        if (repairTimer !== undefined) clearTimeout(repairTimer)
         disposePrompt()
         disposeTools()
         disposeRoutes()
@@ -586,7 +618,6 @@ function runWhisper(file: string, language: string, model: string): Promise<stri
 export function registerCallRecTools(
   ctx: Context,
   store: ReturnType<typeof createCallRecStore>,
-  recordingsDir?: string,
 ): () => void {
   const disposers: Array<() => void> = []
   const renderJson = (_args: unknown, value: unknown): Array<{ type: 'text'; text: string }> => [
@@ -608,6 +639,7 @@ export function registerCallRecTools(
       const limit = Math.max(1, Math.min(Number(args?.limit ?? 20) || 20, 100))
       const hits = store.list()
         .filter((r) => {
+          if (r.deleted === true) return false
           if (date !== '' && !String(r.startTime).startsWith(date)) return false
           if (q === '') return true
           const hay = `${r.contact ?? ''} ${r.fullNumber ?? ''} ${r.callerNo} ${r.calledNo} ${r.file}`.toLowerCase()
@@ -620,28 +652,93 @@ export function registerCallRecTools(
           callType: r.callType,
           who: r.contact ?? r.fullNumber ?? r.callerNo,
           duration: r.duration,
+          matchStatus: r.matchStatus ?? (r.missing === true ? 'missing' : 'matched'),
+          missing: r.missing === true,
           asr: r.asr ?? 'none',
           hasSummary: r.hasSummary === true,
         }))
-      return { total: store.list().length, returned: hits.length, items: hits }
+      return {
+        total: store.list().filter((r) => r.deleted !== true).length,
+        missing: store.list().filter((r) => r.missing === true).length,
+        returned: hits.length,
+        items: hits,
+      }
     },
   })))
 
   disposers.push(ctx.tools.register(defineTool({
     name: 'recording_ingest',
-    description: '把云犀一次性下载链接入库：下载 wav → 按 callId 去重 → 用本机通话记录补全号码与方向 → 统一命名 → 写入录音索引。链接只能使用一次，失败会返回明确原因。',
+    description: '把云犀录音入库：传 url（云犀一次性下载链接）→ 插件下载 wav → 按 callId 去重 → 用本机通话记录（时间±180s + 时长容差）补全号码与呼入/呼出 → 统一命名 YYYY-MM-DD_HHMMSS_方向_号码_时长s_id8.wav → 写入唯一索引。也可传 file（本地已下载的 wav 路径）走同一套命名/匹配。返回 matchStatus：matched=已对上通话记录，unmatched=只按时间命名（号码/方向待补，可再跑 callrec_repair）。链接一次性，失败会返回明确原因。',
     parameters: {
       url: { type: 'string', description: '云犀下载页链接（含 downloadId 与 downloadCode）' },
+      file: { type: 'string', description: '可选：本地 wav 绝对路径（不用链接时）' },
+      id: { type: 'string', description: '可选：文件名里没有 callId 时手动指定 32 位 callId' },
+      time: { type: 'string', description: '可选：没有 callId 时手动指定通话时间 yyyy-MM-dd HH:mm:ss' },
     },
     output: { schema: { type: 'json' }, render: renderJson },
-    async execute(args: { url?: string }): Promise<JsonValue> {
+    async execute(args: { url?: string; file?: string; id?: string; time?: string }): Promise<JsonValue> {
       const url = String(args?.url ?? '').trim()
-      if (url === '') return { ok: false, error: '缺少 url' }
-      const r = await ingestLink(url, {
-        store,
-        recordingsDir: recordingsDir ?? store.recordingsDir,
+      const file = String(args?.file ?? '').trim()
+      if (url !== '') {
+        const r = await ingestLink(url, { store, recordingsDir: store.recordingsDir })
+        return r as unknown as JsonValue
+      }
+      if (file !== '') {
+        const r = await ingestFile(file, { store, recordingsDir: store.recordingsDir }, {
+          id: String(args?.id ?? '').trim() || undefined,
+          time: String(args?.time ?? '').trim() || undefined,
+        })
+        return r as unknown as JsonValue
+      }
+      return { ok: false, error: '缺少 url（云犀链接）或 file（本地 wav 路径）' }
+    },
+  })))
+
+  disposers.push(ctx.tools.register(defineTool({
+    name: 'viaim_sync',
+    description: '把科大讯飞 viaim 耳机录的现场录音/通话录音自动同步进本地录音库：调本机已登录的官方 viaim-cli 列录音 → 逐条取音频直链 → 立即下载 → 走同一套命名/去重/索引（source=viaim，kind=meeting/call）。直链是阿里云 OSS 预签名、会过期，所以只能「列出即下载」。台账 viaim-sync.json 只增不减，跟云犀同步互不影响。想先看有多少条待拉就传 dryRun=true。传 status=true 只查 viaim-cli 装没装/登没登录。',
+    parameters: {
+      status: { type: 'boolean', description: '只查 viaim-cli 是否安装与登录' },
+      dryRun: { type: 'boolean', description: '只列不下载，看本次会拉哪些' },
+      limit: { type: 'number', description: '本次最多处理条数，默认 30' },
+      since: { type: 'string', description: '起始时间 yyyy-MM-dd HH:mm:ss；缺省按台账水位，首次回看 30 天' },
+      kinds: { type: 'string', description: '录音类型，逗号分隔：call 通话 / live 现场 / media 音视频；默认 call,live' },
+      force: { type: 'boolean', description: '连台账里做过的也重做（仅排障）' },
+    },
+    output: { schema: { type: 'json' }, render: renderJson },
+    async execute(args: {
+      status?: boolean; dryRun?: boolean; limit?: number; since?: string; kinds?: string; force?: boolean
+    }): Promise<JsonValue> {
+      if (args?.status === true) {
+        return (await viaimAvailability()) as unknown as JsonValue
+      }
+      const sinceRaw = String(args?.since ?? '').trim()
+      const sinceMs = sinceRaw === '' ? undefined : Date.parse(sinceRaw.replace(' ', 'T'))
+      const kindsRaw = String(args?.kinds ?? '').trim()
+      const kinds = kindsRaw === ''
+        ? undefined
+        : kindsRaw.split(',').map((s) => s.trim()).filter((s) => s === 'call' || s === 'live' || s === 'media') as ViaimKind[]
+      const report = await syncViaim(store, { store, recordingsDir: store.recordingsDir }, {
+        dryRun: args?.dryRun === true,
+        limit: typeof args?.limit === 'number' && Number.isFinite(args.limit) ? args.limit : undefined,
+        sinceMs: sinceMs !== undefined && Number.isFinite(sinceMs) ? sinceMs : undefined,
+        kinds: kinds !== undefined && kinds.length > 0 ? kinds : undefined,
+        force: args?.force === true,
       })
-      return r as unknown as JsonValue
+      return report as unknown as JsonValue
+    },
+  })))
+
+  disposers.push(ctx.tools.register(defineTool({
+    name: 'callrec_repair',
+    description: '维护录音库：按唯一命名规则统一改名、按本机通话记录补全号码与方向、把 _orphans 里能认回 callId 的文件恢复、内容重复的移入 _duplicates。只移动不删除；认不出 callId 的文件原地保留并在报告里列出。建议先 dryRun=true 看报告。',
+    parameters: {
+      dryRun: { type: 'boolean', description: '只计算不移动文件，默认 false' },
+    },
+    output: { schema: { type: 'json' }, render: renderJson },
+    async execute(args: { dryRun?: boolean }): Promise<JsonValue> {
+      const { repairLibrary } = await import('./ingest.ts')
+      return repairLibrary(store, store.recordingsDir, { dryRun: args?.dryRun === true }) as unknown as JsonValue
     },
   })))
 

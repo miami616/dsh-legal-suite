@@ -31,6 +31,27 @@ export interface CallRecording {
   kind?: 'call' | 'meeting' | 'other'
   /** 归档时间 */
   createdAt: string
+  /** 与本机通话记录的匹配结果；unmatched=只拿到 callId 时间，方向/号码待补 */
+  matchStatus?: 'matched' | 'unmatched' | 'manual'
+  /** 与通话记录的时间差（秒），诊断用 */
+  matchDelta?: number
+  /** 自定义名称（列表/详情/导出优先显示，不改文件名） */
+  title?: string
+  /** 用户备注（不影响文件名） */
+  note?: string
+  /** 关联的诉讼案件 / 非诉项目 */
+  caseId?: string
+  caseName?: string
+  /** 已移入回收站（文件在 _trash/ 下，不硬删） */
+  deleted?: boolean
+  deletedAt?: string
+  /** 索引在、文件已不在（保留条目，不静默丢弃） */
+  missing?: boolean
+  /**
+   * 录音来源渠道。新增渠道时**只加枚举不改语义**，UI 侧用 SOURCE_LABEL 出中文徽章。
+   * yunxi=云犀（运营商网侧通话录音）viaim=讯飞耳机 icloud=语音备忘录 auday=Auday 设备 local=本地文件
+   */
+  source?: 'yunxi' | 'viaim' | 'icloud' | 'auday' | 'local'
   /** 转写状态 */
   asr?: 'none' | 'running' | 'done' | 'failed'
   /** 是否已有 AI 纪要 */
@@ -83,11 +104,11 @@ export interface CallRecStatus {
   phone?: string
   lastSyncAt?: string
   count: number
+  /** 索引里有、磁盘上找不到文件的条目数 */
+  missing?: number
   recordingsDir: string
   /** 识别通道 */
   asrProvider?: 'dsh' | 'whisper'
-  /** 是否配置了云犀转写命令（决定是否显示「云犀转写」） */
-  asrCloudEnabled?: boolean
   /** 是否配置了云端 ASR API（OpenAI 兼容） */
   cloudApiEnabled?: boolean
   /** 首选识别来源 */

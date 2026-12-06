@@ -38,6 +38,12 @@ export const callrecApi = {
     ),
   list: () => request<CallRecording[]>('api/agentlex-callrec/list'),
   rescan: () => request<{ added: number; total: number; queued: number }>('api/agentlex-callrec/rescan', { method: 'POST', body: '{}' }),
+  /** 讯飞登录：step=sms 发验证码 / verify 用验证码登录 / status 查状态。 */
+  viaimLogin: (body: { step: 'sms' | 'verify' | 'status'; phone?: string; code?: string }) =>
+    request<{ installed?: boolean; loggedIn?: boolean; cli?: string; sent?: boolean; phone?: string }>(
+      'api/agentlex-callrec/viaim-login',
+      { method: 'POST', body: JSON.stringify(body) },
+    ),
   /** 一键同步讯飞（viaim）耳机录音：拉列表 → 下载 → 入库，逐字稿用讯飞已生成的。 */
   viaimSync: (opts?: { limit?: number; kinds?: string; force?: boolean }) =>
     request<{ ok: boolean; found: number; ingested: number; skipped: number; failed: number; watermark?: string; error?: string }>(

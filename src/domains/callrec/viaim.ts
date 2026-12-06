@@ -555,6 +555,29 @@ export async function syncViaim(
   return report
 }
 
+/**
+ * 向手机号发送登录验证码。
+ *
+ * 之所以要在插件里做这个：viaim-cli 没有 refresh 能力，token 几十分钟就会被服务端
+ * 判过期并清空凭证，用户只能重新走一次短信登录。让它必须开终端，等于每半小时
+ * 打断一次工作，所以把这一步收进界面。
+ */
+export async function sendViaimLoginSms(cli: string, phone: string): Promise<{ ok: boolean; error?: string }> {
+  const r = await callCli(cli, ['auth', 'sms', '--phone', phone])
+  return r.ok ? { ok: true } : { ok: false, error: r.error }
+}
+
+/** 用短信验证码完成登录；只有 status 明确 logged_in 才算成功。 */
+export async function verifyViaimLoginCode(
+  cli: string, phone: string, code: string,
+): Promise<{ ok: boolean; error?: string }> {
+  const r = await callCli(cli, ['auth', 'verify', '--phone', phone, '--code', code])
+  if (!r.ok) return { ok: false, error: r.error }
+  const d = r.data as { logged_in?: boolean } | undefined
+  if (d?.logged_in !== true) return { ok: false, error: '验证码未通过，请确认后再试' }
+  return { ok: true }
+}
+
 /** 给工具描述用：CLI 装没装、登没登录。 */
 export async function viaimAvailability(cliPath?: string): Promise<{
   installed: boolean; cli?: string; loggedIn: boolean; error?: string

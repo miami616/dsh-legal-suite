@@ -162,6 +162,13 @@ export function CallRecPage(): React.ReactElement {
   const [busy, setBusy] = React.useState('')
   /** 列表分批渲染：几百条一次性铺出来会卡，先给 60 条。 */
   const [shownCount, setShownCount] = React.useState(60)
+  /** 讯飞登录：CLI 无 refresh，token 几十分钟就失效，登录入口必须放在界面里 */
+  const [viaimLoggedIn, setViaimLoggedIn] = React.useState<boolean | null>(null)
+  const [loginPhone, setLoginPhone] = React.useState<string>(() => {
+    try { return window.localStorage.getItem('viaim-login-phone') ?? '' } catch { return '' }
+  })
+  const [loginCode, setLoginCode] = React.useState('')
+  const [loginBusy, setLoginBusy] = React.useState<'' | 'sms' | 'verify'>('')
   const [error, setError] = React.useState('')
   const [note, setNote] = React.useState('')
   const [manageMode, setManageMode] = React.useState(false)
@@ -222,6 +229,41 @@ export function CallRecPage(): React.ReactElement {
     }
   }
 
+  /** 查一次讯飞登录态；失败就当未登录，不要停在「不知道」。 */
+  const refreshViaimLogin = async (): Promise<void> => {
+    try {
+      const r = await callrecApi.viaimLogin({ step: 'status' })
+      setViaimLoggedIn(r.loggedIn === true)
+    } catch {
+      setViaimLoggedIn(false)
+    }
+  }
+
+  const doSendLoginSms = async (): Promise<void> => {
+    setError('')
+    setLoginBusy('sms')
+    try {
+      await callrecApi.viaimLogin({ step: 'sms', phone: loginPhone.trim() })
+      try { window.localStorage.setItem('viaim-login-phone', loginPhone.trim()) } catch { /* 隐私模式下写不了 */ }
+      flash('验证码已发出，收到后填进来')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally { setLoginBusy('') }
+  }
+
+  const doVerifyLogin = async (): Promise<void> => {
+    setError('')
+    setLoginBusy('verify')
+    try {
+      await callrecApi.viaimLogin({ step: 'verify', phone: loginPhone.trim(), code: loginCode.trim() })
+      setLoginCode('')
+      setViaimLoggedIn(true)
+      flash('讯飞已登录')
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e))
+    } finally { setLoginBusy('') }
+  }
+
   const openCfg = async (): Promise<void> => {
     setError('')
     try {
@@ -272,6 +314,10 @@ export function CallRecPage(): React.ReactElement {
       await refresh()
       if (r.ok !== true) {
         setError(r.error ?? '同步失败')
+        if ((r.error ?? '').includes('未登录')) {
+          setShowCfg(true)
+          void refreshViaimLogin()
+        }
         return
       }
       const parts = [`新增 ${r.ingested} 条`]
@@ -526,6 +572,40 @@ export function CallRecPage(): React.ReactElement {
 
       {showCfg && (
         <div className="cr-cfg">
+          <div className="cr-login">
+            <div className="cr-login-head">
+              讯飞耳机登录
+              <span className={`cr-tag${viaimLoggedIn === true ? ' ok' : viaimLoggedIn === false ? ' warn' : ''}`}>
+                {viaimLoggedIn === true ? '已登录' : viaimLoggedIn === false ? '未登录' : '检查中'}
+              </span>
+            </div>
+            <div className="cr-login-body">
+              <input
+                className="cr-login-input"
+                value={loginPhone}
+                onChange={(e) => setLoginPhone(e.target.value)}
+                placeholder="手机号"
+                inputMode="numeric"
+              />
+              <button className="cr-btn" disabled={loginBusy !== '' || loginPhone.trim() === ''} onClick={() => void doSendLoginSms()}>
+                {loginBusy === 'sms' ? '发送中…' : '发送验证码'}
+              </button>
+              <input
+                className="cr-login-input cr-login-code"
+                value={loginCode}
+                onChange={(e) => setLoginCode(e.target.value)}
+                placeholder="验证码"
+                inputMode="numeric"
+                maxLength={8}
+              />
+              <button className="cr-btn primary" disabled={loginBusy !== '' || loginCode.trim() === ''} onClick={() => void doVerifyLogin()}>
+                {loginBusy === 'verify' ? '登录中…' : '登录'}
+              </button>
+            </div>
+            <div className="cr-hint">
+              讯飞 CLI 不会自动续期，隔一阵就要重新登录一次；手机号只记在本机浏览器。
+            </div>
+          </div>
           <div className="cr-cfg-grid">
             <label>录音目录</label>
             <input value={cfg.dir} onChange={(e) => setCfg({ ...cfg, dir: e.target.value })} placeholder="wav 所在文件夹" />

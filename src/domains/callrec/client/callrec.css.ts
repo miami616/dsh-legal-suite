@@ -451,6 +451,27 @@ html[data-color-scheme="dark"] [data-agentlex-callrec-root] {
   background: var(--cr-bg);
   box-shadow: var(--cr-shadow);
 }
+[data-agentlex-callrec-root] .cr-login {
+  display: flex; flex-direction: column; gap: 8px;
+  margin-bottom: 16px; padding-bottom: 14px;
+  border-bottom: 1px solid var(--cr-border);
+}
+[data-agentlex-callrec-root] .cr-login-head {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 12.5px; font-weight: 650; color: var(--cr-fg);
+}
+[data-agentlex-callrec-root] .cr-login-body {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+[data-agentlex-callrec-root] .cr-login-input {
+  height: 30px; padding: 0 10px; font-size: 12.5px;
+  border: 1px solid var(--cr-border); border-radius: 8px;
+  background: var(--cr-bg-soft); color: var(--cr-fg); outline: none;
+  transition: border-color .15s ease, background .15s ease;
+}
+[data-agentlex-callrec-root] .cr-login-input:focus { border-color: var(--cr-accent); background: var(--cr-bg); }
+[data-agentlex-callrec-root] .cr-login-input { width: 160px; }
+[data-agentlex-callrec-root] .cr-login-code { width: 110px; }
 [data-agentlex-callrec-root] .cr-cfg-grid {
   display: grid;
   grid-template-columns: 96px minmax(0, 1fr);
@@ -487,7 +508,28 @@ html[data-color-scheme="dark"] [data-agentlex-callrec-root] {
   [data-agentlex-callrec-root] .cr-actions button.cr-btn { height: 38px; padding: 0 14px; font-size: 13px; }
   [data-agentlex-callrec-root] button.cr-play { width: 44px; height: 44px; font-size: 15px; }
   [data-agentlex-callrec-root] .cr-track { height: 6px; }
-  [data-agentlex-callrec-root] .cr-cfg-grid { grid-template-columns: 1fr; gap: 6px 0; }
+  [data-agentlex-callrec-root] .cr-login {
+  display: flex; flex-direction: column; gap: 8px;
+  margin-bottom: 16px; padding-bottom: 14px;
+  border-bottom: 1px solid var(--cr-border);
+}
+[data-agentlex-callrec-root] .cr-login-head {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 12.5px; font-weight: 650; color: var(--cr-fg);
+}
+[data-agentlex-callrec-root] .cr-login-body {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+[data-agentlex-callrec-root] .cr-login-input {
+  height: 30px; padding: 0 10px; font-size: 12.5px;
+  border: 1px solid var(--cr-border); border-radius: 8px;
+  background: var(--cr-bg-soft); color: var(--cr-fg); outline: none;
+  transition: border-color .15s ease, background .15s ease;
+}
+[data-agentlex-callrec-root] .cr-login-input:focus { border-color: var(--cr-accent); background: var(--cr-bg); }
+[data-agentlex-callrec-root] .cr-login-input { width: 160px; }
+[data-agentlex-callrec-root] .cr-login-code { width: 110px; }
+[data-agentlex-callrec-root] .cr-cfg-grid { grid-template-columns: 1fr; gap: 6px 0; }
   [data-agentlex-callrec-root] .cr-cfg-grid label { margin-top: 8px; }
   [data-agentlex-callrec-root] .cr-cfg { padding: 14px; }
   [data-agentlex-callrec-root] .cr-empty { padding: 28px 16px; }

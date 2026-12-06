@@ -9,7 +9,7 @@
  *
  * 前缀 /api/agentlex-callrec：
  *   GET  status / list / detail / audio
- *   POST rescan / transcribe / summary / todos-to-task / viaim-sync
+ *   POST rescan / transcribe / summary / todos-to-task / viaim-sync / viaim-login
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { spawn, spawnSync } from 'node:child_process'
@@ -21,7 +21,7 @@ import type {} from '@deepseek-ai/dsh-host-webserver'
 import type { ApiResponse, CallDetail, CallRecStatus, CallRecording } from './store/types.ts'
 import { buildRecordingName, formatDateTime, idTail, monthDir, type Direction } from './core.ts'
 import type { CallRecStore } from './store/callrec-store.ts'
-import { syncViaim, viaimAvailability, type ViaimKind } from './viaim.ts'
+import { resolveViaimCli, sendViaimLoginSms, syncViaim, verifyViaimLoginCode, viaimAvailability, type ViaimKind } from './viaim.ts'
 
 export interface RouteDeps {
   store: CallRecStore
@@ -217,6 +217,51 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
     const todo = pending()
     if (todo.length > 0) void pipeline(todo)
     ok(res, { added: report.added, total: store.list().length, queued: todo.length, report })
+  })
+
+  /**
+   * 讯飞登录（短信验证码）。
+   *
+   * viaim-cli 没有 refresh 命令，token 几十分钟就会被服务端判过期并清空凭证，
+   * 必须重新登录。把这一步放进界面，省得用户每半小时去开一次终端。
+   *   step=sms    { phone }          发送验证码
+   *   step=verify { phone, code }    用验证码完成登录
+   *   step=status                    查当前登录态
+   */
+  route('/api/agentlex-callrec/viaim-login', async (d, b, _r, res) => {
+    const cli = resolveViaimCli()
+    if (cli === undefined) {
+      fail(res, new Error('没找到 viaim-cli，无法登录（应装在 ~/.local/bin/viaim-cli）'))
+      return
+    }
+    const step = String(b.step ?? d.step ?? '').trim()
+    if (step === 'status' || step === '') {
+      ok(res, await viaimAvailability())
+      return
+    }
+    const phone = String(b.phone ?? d.phone ?? '').trim()
+    if (!/^\d{6,15}$/.test(phone)) {
+      fail(res, new Error('手机号格式不对'))
+      return
+    }
+    if (step === 'sms') {
+      const r = await sendViaimLoginSms(cli, phone)
+      if (!r.ok) { fail(res, new Error(r.error ?? '验证码发送失败')); return }
+      ok(res, { sent: true, phone })
+      return
+    }
+    if (step === 'verify') {
+      const code = String(b.code ?? d.code ?? '').trim()
+      if (!/^\d{4,8}$/.test(code)) {
+        fail(res, new Error('验证码格式不对'))
+        return
+      }
+      const r = await verifyViaimLoginCode(cli, phone, code)
+      if (!r.ok) { fail(res, new Error(r.error ?? '登录失败')); return }
+      ok(res, { loggedIn: true, phone })
+      return
+    }
+    fail(res, new Error('未知的登录步骤：' + step))
   })
 
   /**

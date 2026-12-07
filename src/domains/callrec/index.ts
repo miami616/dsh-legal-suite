@@ -867,9 +867,14 @@ export function registerCallRecTools(
       file: { type: 'string', description: '可选：本地 wav 绝对路径（不用链接时）' },
       id: { type: 'string', description: '可选：文件名里没有 callId 时手动指定 32 位 callId' },
       time: { type: 'string', description: '可选：没有 callId 时手动指定通话时间 yyyy-MM-dd HH:mm:ss' },
+      source: { type: 'string', description: '可选：来源渠道 yunxi/viaim/icloud/auday/local。传 url 时默认 yunxi；不传时按主键与命名推断' },
     },
     output: { schema: { type: 'json' }, render: renderJson },
-    async execute(args: { url?: string; file?: string; id?: string; time?: string }): Promise<JsonValue> {
+    async execute(args: { url?: string; file?: string; id?: string; time?: string; source?: string }): Promise<JsonValue> {
+      const pickSource = (): 'yunxi' | 'viaim' | 'icloud' | 'auday' | 'local' | undefined => {
+        const v = String(args?.source ?? '').trim()
+        return v === 'yunxi' || v === 'viaim' || v === 'icloud' || v === 'auday' || v === 'local' ? v : undefined
+      }
       const url = String(args?.url ?? '').trim()
       const file = String(args?.file ?? '').trim()
       if (url !== '') {
@@ -880,6 +885,7 @@ export function registerCallRecTools(
         const r = await ingestFile(file, { store, recordingsDir: store.recordingsDir }, {
           id: String(args?.id ?? '').trim() || undefined,
           time: String(args?.time ?? '').trim() || undefined,
+          source: pickSource(),
         })
         return r as unknown as JsonValue
       }

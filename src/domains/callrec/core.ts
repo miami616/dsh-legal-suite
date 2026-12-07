@@ -144,6 +144,33 @@ export function isCallId(id: string): boolean {
 }
 
 /**
+ * 推断一条录音的来源渠道。
+ *
+ * 入库时若能拿到 callId 或显式 source，本来就有正确标签；历史数据里有一批是
+ * 云犀 H5 同步下来的（有呼入/呼出方向、名字也是云犀那套规范命名），但入库时
+ * 详情页 URL 没带 id，主键退化成 file:<sha16>，于是被标成「本地」。这里按
+ * 可核实的证据补回：有方向的通话 + 规范命名里的 id8，就认定为云犀。
+ */
+export function inferSource(rec: {
+  id?: string
+  source?: 'yunxi' | 'viaim' | 'icloud' | 'auday' | 'local'
+  callType?: string
+  file?: string
+}): 'yunxi' | 'viaim' | 'icloud' | 'auday' | 'local' {
+  // local 是入库时的兜底默认值，不等于「用户明确说是本地文件」，允许按证据升级；
+  // 其它来源（viaim/icloud/auday/yunxi）是明确声明的，一律尊重。
+  if (rec.source !== undefined && rec.source !== 'local') return rec.source
+  if (isCallId(String(rec.id ?? ''))) return 'yunxi'
+  // 只有云犀那条链路会填「呼入/呼出」；文件名带 id8 说明是它那套规范命名
+  const direction = String(rec.callType ?? '').trim()
+  if (direction === '呼入' || direction === '呼出') {
+    const name = String(rec.file ?? '').split('/').pop() ?? ''
+    if (/^\d{4}-\d{2}-\d{2}_\d{6}_(?:呼入|呼出)_.+_\d+s_[0-9a-z]{8}\.[a-z0-9]+$/i.test(name)) return 'yunxi'
+  }
+  return 'local'
+}
+
+/**
  * 外部录音来源的稳定主键前缀（viaim: / icloud: / auday: …）。
  *
  * 这类 id 由来源系统确定，**索引体检不得把它们归一成 file:<sha16>**：

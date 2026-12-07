@@ -30,6 +30,7 @@ import { searchCallRecordings } from '../lib/domains/callrec/search.js'
 import { layoutMind, mindTextWidth, parseMind } from '../lib/domains/callrec/mind-layout.js'
 import { formatWhisperJson, parseSummaryJson, parseTodoList } from '../lib/domains/callrec/index.js'
 import { parseByteRange } from '../lib/domains/callrec/range.js'
+import { inferSource } from '../lib/domains/callrec/core.js'
 
 /* ---------------- 测试素材 ---------------- */
 
@@ -186,6 +187,29 @@ test('待办提取：兼容数组/对象/围栏/换行兜底，去重且不编�
   assert.deepEqual(parseTodoList('- 整理会议纪要\n2. 催仲裁材料\n3、发快递'), ['整理会议纪要', '催仲裁材料', '发快递'])
   // 重复项只留一条
   assert.deepEqual(parseTodoList('["同一件事","同一件事"]'), ['同一件事'])
+})
+
+/* ---------------- 来源推断 ---------------- */
+
+test('来源推断：云犀同步的历史数据能从证据还原，不误标其它来源', () => {
+  const base = { startTime: '', duration: 0, size: 0, sha256: '', createdAt: '', callerNo: '', calledNo: '', file: '' }
+  // 云犀 H5 同步：主键退化成内容哈希，但有方向 + 云犀规范命名 → 应认回 yunxi
+  assert.equal(inferSource({ ...base, id: 'file:cb6508cb70aee2d8', callType: '呼入',
+    file: '/x/2026-12-07_161126_呼入_95588_17s_0036b933.wav' }), 'yunxi')
+  // 有 callId 主键本身就是云犀
+  assert.equal(inferSource({ ...base, id: '26120714530935150001016500369c0c' }), 'yunxi')
+  // 已标注的来源不动
+  assert.equal(inferSource({ ...base, id: 'viaim:abc', source: 'viaim' }), 'viaim')
+  // 已存成 local 但证据指向云犀的（历史误标），应升级为 yunxi
+  assert.equal(inferSource({ ...base, id: 'file:x', source: 'local', callType: '呼出',
+    file: '/x/2026-12-07_180148_呼出_15098985373_40s_001a8f9d.wav' }), 'yunxi')
+  // 真本地文件保持 local
+  assert.equal(inferSource({ ...base, id: 'file:x', source: 'local', file: '/x/随便.wav' }), 'local')
+  // 会议录音（无方向、命名也不是云犀通话式）仍是本地
+  assert.equal(inferSource({ ...base, id: 'file:7e087e30e9fd5d7b',
+    file: '/x/2026-12-04_093558_体育公司清算组会议1204_1836s_7e087e30.m4a' }), 'local')
+  // 只有方向但命名不合规，宁可不猜
+  assert.equal(inferSource({ ...base, id: 'file:abc', callType: '呼出', file: '/x/随便.wav' }), 'local')
 })
 
 /* ---------------- 音频 Range 解析 ---------------- */

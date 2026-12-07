@@ -19,7 +19,7 @@ import { createHash } from 'node:crypto'
 import { homedir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import {
-  dateFromName, formatDateTime, isAudioFile, isCallId, isExternalRecordId, normalizeNumber,
+  dateFromName, formatDateTime, inferSource, isAudioFile, isCallId, isExternalRecordId, normalizeNumber,
   parseRecordingName, readAudioMeta,
 } from '../core.ts'
 import { loadContactBook, lookupContact } from '../contacts.ts'
@@ -525,7 +525,11 @@ export function createCallRecStore(dataDir: string, recordingsDir: string, inbox
       writeJson(sessionPath, session)
       return session
     },
-    list: () => [...index].sort((a, b) => (b.startTime ?? '').localeCompare(a.startTime ?? '')),
+    // 读取时补齐来源标签：历史数据里云犀同步下来的那批被标成了 local，
+    // 这里按 inferSource 的证据还原，不动物理文件、不写盘。
+    list: () => [...index]
+      .map((rec) => ({ ...rec, source: inferSource(rec) }))
+      .sort((a, b) => (b.startTime ?? '').localeCompare(a.startTime ?? '')),
     get: (id) => index.find((r) => r.id === id),
     upsert(rec) {
       const i = index.findIndex((r) => r.id === rec.id)

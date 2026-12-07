@@ -296,6 +296,19 @@ export function CallRecPage({ onClose }: CallRecPageProps = {}): React.ReactElem
     finally { setBusy('') }
   }
 
+  /** 批量补全本地录音的多视图纪要（后台串行，逐条落盘）。 */
+  const doBackfill = async (): Promise<void> => {
+    setError('')
+    setBusy('backfill')
+    try {
+      const result = await callrecApi.summaryBackfill({ limit: 20 })
+      if (result.started === 0) flash('没有需要补全的录音（本地识别且已有多视图）')
+      else flash(`已开始补全 ${result.started} 条，后台串行执行，可关闭本页`)
+      window.setTimeout(() => { void refresh(false) }, 4000)
+    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
+    finally { setBusy('') }
+  }
+
   const doRepair = async (dryRun: boolean): Promise<void> => {
     setError('')
     setBusy(dryRun ? 'repair-preview' : 'repair')
@@ -343,6 +356,34 @@ export function CallRecPage({ onClose }: CallRecPageProps = {}): React.ReactElem
       setDetail((previous) => previous.id === id || previous.id === '' ? { ...previous, id, sumStatus: 'running' } : previous)
       setDetailRevision((revision) => revision + 1)
       flash('已开始整理重点纪要')
+    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
+    finally { setBusy('') }
+  }
+
+  /** 拉取讯飞云端已整理好的报告，替换本地模型纪要。 */
+  const doViaimRefresh = async (id: string): Promise<void> => {
+    setError('')
+    setBusy('viaim-refresh')
+    try {
+      const result = await callrecApi.viaimRefresh(id)
+      if (result.running === true) { flash('正在拉取讯飞纪要…'); return }
+      setDetail(await callrecApi.detail(id))
+      await refresh()
+      flash('已采用讯飞云端纪要')
+    } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
+    finally { setBusy('') }
+  }
+
+  /** 讯飞没给待办时，从纪要正文里用本地模型补一份。 */
+  const doExtractTodos = async (id: string): Promise<void> => {
+    setError('')
+    setBusy('todos')
+    try {
+      const result = await callrecApi.todosExtract(id)
+      if (result.running === true) { flash('正在提取待办…'); return }
+      setDetail(await callrecApi.detail(id))
+      await refresh(false)
+      flash((result.extracted ?? 0) > 0 ? `已提取 ${result.extracted} 项待办` : '纪要里没有需要我方可执行的待办')
     } catch (cause) { setError(cause instanceof Error ? cause.message : String(cause)) }
     finally { setBusy('') }
   }
@@ -498,6 +539,8 @@ export function CallRecPage({ onClose }: CallRecPageProps = {}): React.ReactElem
           onTranscribe={(id) => void doTranscribe(id)}
           onCloudAsr={(id) => void doCloudApiAsr(id)}
           onSummary={(id) => void doSummary(id)}
+          onViaimRefresh={(id) => void doViaimRefresh(id)}
+          onExtractTodos={(id) => void doExtractTodos(id)}
           onToggleTodo={(id, index, done) => void toggleTodo(id, index, done)}
           onTodosToTask={(id) => void doTodosToTask(id)}
           onCopy={(text, label) => void copyText(text, label)}
@@ -511,7 +554,7 @@ export function CallRecPage({ onClose }: CallRecPageProps = {}): React.ReactElem
       {showCfg && <CallRecSettingsDialog cfg={cfg} onChange={setCfg} onClose={() => setShowCfg(false)} onSave={() => void saveCfg()} saving={busy === 'config'} viaimLoggedIn={viaimLoggedIn} loginPhone={loginPhone} loginCode={loginCode} loginBusy={loginBusy} onPhoneChange={setLoginPhone} onCodeChange={setLoginCode} onSendSms={() => void doSendLoginSms()} onVerify={() => void doVerifyLogin()} />}
       {edit !== null && <CallRecEditDialog edit={edit} caseOptions={caseOptions} saving={busy === 'edit'} onChange={setEdit} onClose={() => setEdit(null)} onSave={() => void saveEdit()} />}
       {deleteTarget !== null && <CallRecDeleteDialog name={deleteTarget.title ?? deleteTarget.contact ?? deleteTarget.fullNumber ?? deleteTarget.callerNo ?? '这条录音'} busy={busy === 'delete'} onClose={() => setDeleteTarget(null)} onConfirm={() => void confirmDelete()} />}
-      {maintenanceOpen && <CallRecMaintenanceDialog busy={busy} repairReady={repairReady} report={repairReport} onClose={() => setMaintenanceOpen(false)} onScan={() => void doRescan()} onPreview={() => void doRepair(true)} onApply={() => void doRepair(false)} />}
+      {maintenanceOpen && <CallRecMaintenanceDialog busy={busy} repairReady={repairReady} report={repairReport} onClose={() => setMaintenanceOpen(false)} onScan={() => void doRescan()} onPreview={() => void doRepair(true)} onApply={() => void doRepair(false)} onBackfill={() => void doBackfill()} />}
     </div>
   )
 }

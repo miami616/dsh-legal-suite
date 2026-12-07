@@ -26,6 +26,7 @@ import { formatDateTime } from './core.ts'
 import { ingestFile, type IngestDeps, type IngestResult } from './ingest.ts'
 import { resolveDataDir } from './sync-state.ts'
 import type { CallRecStore } from './store/callrec-store.ts'
+import type { CallSummaryViews, ViaimRealtimeTopic } from './store/types.ts'
 
 const run = promisify(execFile)
 
@@ -201,13 +202,34 @@ export interface ViaimDetail {
   durationMs?: number
   /** 讯飞云端已经转好的逐字稿（拼成纯文本，UI 直接渲染） */
   transcript?: string
-  /** 纪要（不一定有） */
+  /** 讯飞整理好的结构化报告（detail.st，Markdown，含各议题与后续安排）——纪要首选 */
+  report?: string
+  /** 思维导图版纪要（detail.mind，Markdown 层级） */
+  mind?: string
+  /** 纯文本纪要（detail.summary，会议/通话常为空） */
   summary?: string
   /** 一句话摘要 */
   overview?: string
+  /** 实时摘要等额外版本（muti_summary_list → version-detail，按议题分段带时间） */
+  realtime?: ViaimRealtimeTopic[]
   /** 待办 */
   todos?: string[]
   error?: string
+}
+
+/**
+ * 从讯飞详情里挑出最完整的一份纪要。
+ *
+ * 讯飞的 `summary` 字段对会议/通话经常是空的，真正整理好的正文在 `st`（结构化报告）
+ * 与 `mind`（思维导图）里。优先级：结构化报告 > 思维导图 > 纯文本纪要 > 一句话摘要。
+ * 只要讯飞给了任何一份，就直接用，不再让本地模型重复提炼。
+ */
+export function pickViaimSummary(detail: ViaimDetail): string {
+  for (const candidate of [detail.report, detail.mind, detail.summary, detail.overview]) {
+    const text = (candidate ?? '').trim()
+    if (text !== '') return text
+  }
+  return ''
 }
 
 /**
@@ -248,6 +270,10 @@ export async function getViaimDetail(cli: string, recordId: string): Promise<Via
       .filter((x) => x !== '')
     : []
 
+  // 额外摘要版本（实时摘要等）：目录在 muti_summary_list，正文要逐版取 version-detail。
+  // 尽力而为——取不到不影响报告/思维导图/逐字稿这些主内容。
+  const realtime = await fetchViaimRealtime(cli, recordId, d.muti_summary_list)
+
   const url = String(d.url ?? '').trim()
   return {
     url: url === '' ? undefined : url,
@@ -255,11 +281,50 @@ export async function getViaimDetail(cli: string, recordId: string): Promise<Via
     title: String(d.title ?? ''),
     durationMs: Number(d.duration ?? 0),
     transcript: lines.length > 0 ? lines.join('\n') : undefined,
+    report: String(d.st ?? '').trim() || undefined,
+    mind: String(d.mind ?? '').trim() || undefined,
     summary: String(d.summary ?? '').trim() || undefined,
     overview: String(d.overview ?? '').trim() || undefined,
+    realtime,
     todos: todos.length > 0 ? todos : undefined,
     error: url === '' ? '该条暂无音频链接（可能仍在转写或只有文本）' : undefined,
   }
+}
+
+/**
+ * 取额外摘要版本正文（实时摘要）。version-detail 的 summary 是一段 JSON 字符串，
+ * 解析后为议题数组 {title, content, start_time, end_time}。只取 realtime 类版本，
+ * 最多 3 版，避免对单条录音发起过多 CLI 调用。失败静默跳过。
+ */
+async function fetchViaimRealtime(cli: string, recordId: string, mutiRaw: unknown): Promise<ViaimRealtimeTopic[] | undefined> {
+  if (!Array.isArray(mutiRaw)) return undefined
+  const entries = (mutiRaw as Array<Record<string, unknown>>)
+    .filter((x) => String(x.summary_id ?? '') !== '')
+    .slice(0, 3)
+  const topics: ViaimRealtimeTopic[] = []
+  for (const entry of entries) {
+    const summaryId = String(entry.summary_id ?? '')
+    const r = await callCli(cli, ['record', 'summary', 'version-detail', '--record-id', recordId, '--summary-id', summaryId])
+    if (!r.ok) continue
+    const vd = r.data as Record<string, unknown> | undefined
+    const rawSummary = vd?.summary
+    let parsed: unknown = rawSummary
+    if (typeof rawSummary === 'string') {
+      try { parsed = JSON.parse(rawSummary) } catch { continue }
+    }
+    if (!Array.isArray(parsed)) continue
+    for (const t of parsed as Array<Record<string, unknown>>) {
+      const content = String(t.content ?? '').trim()
+      if (content === '') continue
+      topics.push({
+        title: String(t.title ?? '').trim(),
+        content,
+        startMs: Number(t.start_time ?? 0) || undefined,
+        endMs: Number(t.end_time ?? 0) || undefined,
+      })
+    }
+  }
+  return topics.length > 0 ? topics : undefined
 }
 
 /* ───────────────────────── 台账 ───────────────────────── */
@@ -351,23 +416,49 @@ function downloadTo(url: string, dest: string): Promise<void> {
 /**
  * 把 viaim 云端已经生成的文本写进本地旁车，并把索引状态标成「已完成」，
  * 这样本地 ASR / 纪要流水线不会再对这条录音重跑一遍。
+ *
+ * 纪要首选讯飞整理好的结构化报告（st），其次思维导图（mind）——`summary` 字段
+ * 对会议/通话经常为空，不能只看它。合并式写入：保留已有逐字稿与待办勾选状态，
+ * 覆盖本地模型纪要时把旧的一份留作备份。同步入库与「拉取讯飞纪要」共用此函数。
  */
-function saveViaimDetail(store: CallRecStore, id: string, detail: ViaimDetail): void {
-  const transcript = detail.transcript ?? ''
-  const summary = detail.summary ?? ''
-  const todos = dedupeTodos(detail.todos, detail.overview)
-  if (transcript === '' && summary === '' && todos === undefined) return
+export function saveViaimDetail(store: CallRecStore, id: string, detail: ViaimDetail): void {
+  const before = store.detail(id)
+  const transcript = (detail.transcript ?? '').trim() !== '' ? (detail.transcript ?? '') : (before.transcript ?? '')
+  const summary = pickViaimSummary(detail)
+  const finalSummary = summary !== '' ? summary : (before.summary ?? '')
+  const incomingTodos = dedupeTodos(detail.todos, detail.overview)
+  const oldTodos = before.todos ?? []
+  const todos = incomingTodos === undefined
+    ? oldTodos
+    : incomingTodos.map((text) => ({ text, done: oldTodos.find((t) => t.text === text)?.done === true }))
+  if (transcript === '' && finalSummary === '' && todos.length === 0) return
 
+  const replacedLocal = summary !== '' && (before.summary ?? '') !== '' && before.summarySource !== 'viaim · 讯飞'
+  // 多视图分别保存：报告/思维导图/实时摘要/一句话。本次没取到的视图沿用旧的，避免刷新丢内容。
+  const prevViews = before.views ?? before.viaimViews ?? {}
+  const views: CallSummaryViews = {
+    report: (detail.report ?? '').trim() !== '' ? detail.report : prevViews.report,
+    mind: (detail.mind ?? '').trim() !== '' ? detail.mind : prevViews.mind,
+    realtime: detail.realtime !== undefined && detail.realtime.length > 0 ? detail.realtime : prevViews.realtime,
+    overview: (detail.overview ?? '').trim() !== '' ? detail.overview : prevViews.overview,
+  }
+  const hasViews = views.report !== undefined || views.mind !== undefined || views.realtime !== undefined || views.overview !== undefined
   store.saveDetail({
+    ...before,
     id,
-    asrStatus: transcript === '' ? 'idle' : 'done',
+    asrStatus: transcript === '' ? (before.asrStatus ?? 'idle') : 'done',
     transcript: transcript === '' ? undefined : transcript,
-    sumStatus: summary === '' ? 'idle' : 'done',
-    summary: summary === '' ? undefined : summary,
-    todos: todos === undefined ? undefined : todos.map((text) => ({ text })),
-    // 明确标注来源，免得以后看到「已转写」以为是本机识别出来的
-    asrSource: transcript === '' ? undefined : 'viaim · 讯飞',
-    summarySource: summary === '' ? undefined : 'viaim · 讯飞',
+    sumStatus: finalSummary === '' ? 'idle' : 'done',
+    summary: finalSummary === '' ? undefined : finalSummary,
+    todos: todos.length === 0 ? undefined : todos,
+    ...(incomingTodos !== undefined && incomingTodos.length > 0 ? { todosSource: 'viaim' as const } : {}),
+    // 明确标注来源，免得以后看到「已转写/已提炼」以为是本机做的
+    asrSource: transcript === '' ? before.asrSource : 'viaim · 讯飞',
+    summarySource: summary !== '' ? 'viaim · 讯飞' : before.summarySource,
+    ...(replacedLocal ? { localSummaryBackup: before.summary } : {}),
+    views: hasViews ? views : undefined,
+    viewsSource: hasViews ? 'viaim' : before.viewsSource,
+    error: '',
     updatedAt: new Date().toISOString(),
   })
 
@@ -375,9 +466,9 @@ function saveViaimDetail(store: CallRecStore, id: string, detail: ViaimDetail): 
   if (rec !== undefined) {
     store.upsert({
       ...rec,
-      asr: transcript === '' ? 'none' : 'done',
-      hasSummary: summary !== '' || rec.hasSummary === true,
-      todoCount: todos === undefined ? rec.todoCount : todos.length,
+      asr: transcript === '' ? rec.asr : 'done',
+      hasSummary: finalSummary !== '' || rec.hasSummary === true,
+      todoCount: todos.length === 0 ? rec.todoCount : todos.length,
     })
   }
 }

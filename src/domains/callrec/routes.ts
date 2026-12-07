@@ -13,23 +13,26 @@
  */
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { spawn, spawnSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, createReadStream, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, extname, join } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
-import type { ApiResponse, CallDetail, CallRecStatus, CallRecording } from './store/types.ts'
+import type { ApiResponse, CallDetail, CallRecStatus, CallRecording, CallSummaryViews } from './store/types.ts'
 import { buildRecordingName, formatDateTime, idTail, monthDir, type Direction } from './core.ts'
 import { searchCallRecordings } from './search.ts'
+import { parseByteRange } from './range.ts'
 import type { CallRecStore } from './store/callrec-store.ts'
-import { resolveViaimCli, sendViaimLoginSms, syncViaim, verifyViaimLoginCode, viaimAvailability, type ViaimKind } from './viaim.ts'
+import { getViaimDetail, resolveViaimCli, saveViaimDetail, sendViaimLoginSms, syncViaim, verifyViaimLoginCode, viaimAvailability, type ViaimKind } from './viaim.ts'
 
 export interface RouteDeps {
   store: CallRecStore
   /** 本地语音识别：wav 文件 → 文本 */
   transcribe: (file: string, language: string) => Promise<string>
   /** 本地模型提炼：逐字稿 → 纪要 + 待办 */
-  summarize: (transcript: string, meta: { who: string; callType: string; startTime: string }) => Promise<{ summary?: string; todos?: string[]; model?: string }>
+  summarize: (transcript: string, meta: { who: string; callType: string; startTime: string }) => Promise<{ summary?: string; todos?: string[]; model?: string; views?: CallSummaryViews }>
+  /** 从已有纪要正文里提取「我方待办」（讯飞 todo_list 为空时兜底） */
+  extractTodos?: (text: string, meta: { who: string; callType: string; startTime: string }) => Promise<{ todos: string[]; model?: string }>
   /** 任务中心内部调用 */
   taskApi?: (path: string, body: unknown) => Promise<unknown>
   /** 识别通道，仅用于页面展示 */
@@ -132,6 +135,8 @@ function wavDurationSeconds(file: string): number {
 const inflight = new Set<string>()
 /** 进程级流水线锁，同上。 */
 let pipelineRunning = false
+/** 多视图纪要批量补全也走进程级锁，重挂载后不会叠跑。 */
+let backfillRunning = false
 
 export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
   const { store } = deps
@@ -272,7 +277,81 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
     // 新入库的若有缺纪要的，交给既有流水线兜底
     const todo = pending()
     if (todo.length > 0) void pipeline(todo)
+    // 讯飞有报告但 todo_list 为空的，后台补一份待办（只读文本，串行，一次最多 10 条）
+    const needTodos = report.items
+      .filter((item) => item.action === 'ingested')
+      .map((item) => `viaim:${item.recordId}`)
+      .filter((id) => (store.detail(id).todos ?? []).length === 0)
+      .slice(0, 10)
+    if (needTodos.length > 0 && deps.extractTodos !== undefined) {
+      void (async () => {
+        for (const id of needTodos) {
+          try { await runTodoExtract(id, true) } catch { /* 单条失败不影响后续 */ }
+        }
+      })()
+    }
     ok(res, report)
+  })
+
+  /**
+   * 拉取讯飞云端纪要：对已入库的 viaim 录音重新取 detail，把讯飞整理好的
+   * 结构化报告（st）/思维导图（mind）直接落为本地纪要，替换本地模型那份。
+   * 只读云端文本，不下载音频、不跑 ASR。
+   */
+  route('/api/agentlex-callrec/viaim-refresh', async (d, b, _r, res) => {
+    const id = String(d.id ?? b.id ?? '')
+    const rec = store.get(id)
+    if (rec === undefined) throw new Error('没有这条录音')
+    if (rec.source !== 'viaim' || !id.startsWith('viaim:')) throw new Error('这条录音不是讯飞来源，无法拉取讯飞纪要')
+    const key = `viaim-refresh:${id}`
+    if (inflight.has(key)) { ok(res, { running: true }); return }
+    const cli = resolveViaimCli()
+    if (cli === undefined) throw new Error('没找到 viaim-cli（应装在 ~/.local/bin/viaim-cli）')
+    if (!(await viaimAvailability()).loggedIn) throw new Error('viaim-cli 未登录，先在设置里登录讯飞')
+    inflight.add(key)
+    try {
+      const detail = await getViaimDetail(cli, id.slice('viaim:'.length))
+      const hasText = (detail.transcript ?? '') !== '' || (detail.report ?? '') !== '' || (detail.mind ?? '') !== '' || (detail.summary ?? '') !== '' || (detail.overview ?? '') !== ''
+      if (!hasText) throw new Error(detail.error ?? '讯飞云端还没有生成纪要，稍后再试')
+      saveViaimDetail(store, id, detail)
+      // 讯飞的 todo_list 常为空：有报告但没有待办时，用本地模型从正文里补一份
+      let todos = (store.detail(id).todos ?? []).length
+      if (todos === 0) {
+        try { todos = await runTodoExtract(id, true) } catch { /* 提取失败不影响纪要 */ }
+      }
+      const after = store.detail(id)
+      ok(res, { updated: true, summarySource: after.summarySource ?? '', todoCount: (after.todos ?? []).length })
+    } finally { inflight.delete(key) }
+  })
+
+  /**
+   * 批量补全本地录音的多视图纪要（报告/思维导图/实时摘要）。
+   * 只处理「本地识别、已有逐字稿、还没有多视图」的录音；讯飞来源走 viaim-refresh，
+   * 不在这里重复跑本地模型。后台串行执行，逐条落盘，不阻塞请求。
+   */
+  route('/api/agentlex-callrec/summary-backfill', async (d, b, _r, res) => {
+    const raw = Number(b.limit ?? d.limit ?? 20)
+    const limit = Number.isFinite(raw) && raw > 0 ? Math.min(Math.floor(raw), 100) : 20
+    const force = b.force === true || d.force === 'true'
+    if (backfillRunning) { ok(res, { running: true, queued: 0, started: 0 }); return }
+    const candidates = store.list().filter((rec) => {
+      if (rec.deleted === true || rec.missing === true || rec.source === 'viaim') return false
+      const det = store.detail(rec.id)
+      if ((det.transcript ?? '').trim() === '') return false
+      if (!force && (det.views !== undefined || det.viaimViews !== undefined)) return false
+      return true
+    }).slice(0, limit)
+    if (candidates.length === 0) { ok(res, { running: false, queued: 0, started: 0 }); return }
+    const ids = candidates.map((r) => r.id)
+    ok(res, { running: true, queued: ids.length, started: ids.length })
+    void (async () => {
+      backfillRunning = true
+      try {
+        for (const id of ids) {
+          try { await doSummary(id) } catch { /* 单条失败不影响后续 */ }
+        }
+      } finally { backfillRunning = false }
+    })()
   })
 
   /** 配置读写：GET 读（key 只回掩码），POST 存（写 cloud-asr.json + 目录）。 */
@@ -327,25 +406,49 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
       sendJson(res, 404, { success: false, error: rec === undefined ? '没有这条录音' : '录音文件已不在原位置（可在维护里恢复）' })
       return
     }
-    const buf = readFileSync(rec.file)
-    const total = buf.length
-    const range = req.headers.range
-    if (typeof range === 'string' && range.startsWith('bytes=')) {
-      const [startStr, endStr] = range.replace('bytes=', '').split('-')
-      const start = Number.parseInt(startStr ?? '0', 10) || 0
-      const end = endStr !== undefined && endStr !== '' ? Number.parseInt(endStr, 10) : total - 1
-      const safeEnd = Math.min(Number.isFinite(end) ? end : total - 1, total - 1)
-      res.writeHead(206, {
-        'content-type': mimeOf(rec.file),
-        'content-length': String(safeEnd - start + 1),
-        'content-range': `bytes ${start}-${safeEnd}/${total}`,
-        'accept-ranges': 'bytes',
-      })
-      res.end(buf.subarray(start, safeEnd + 1))
+    let total = 0
+    try { total = statSync(rec.file).size } catch {
+      sendJson(res, 404, { success: false, error: '录音文件读取失败（可能已移动）' })
       return
     }
-    res.writeHead(200, { 'content-type': mimeOf(rec.file), 'content-length': String(total), 'accept-ranges': 'bytes' })
-    res.end(buf)
+    const mime = mimeOf(rec.file)
+    const range = parseByteRange(req.headers.range, total)
+
+    if (range === 'unsatisfiable') {
+      res.writeHead(416, { 'content-range': `bytes */${total}`, 'accept-ranges': 'bytes' })
+      res.end()
+      return
+    }
+
+    // 音频文件内容不会变：允许浏览器短期缓存，重开同一条录音不必再走网络卷
+    const baseHeaders: Record<string, string> = {
+      'content-type': mime,
+      'accept-ranges': 'bytes',
+      'cache-control': 'private, max-age=300',
+    }
+    const start = range === null ? 0 : range.start
+    const end = range === null ? total - 1 : range.end
+    const length = Math.max(0, end - start + 1)
+    if (range === null) {
+      res.writeHead(200, { ...baseHeaders, 'content-length': String(length) })
+    } else {
+      res.writeHead(206, {
+        ...baseHeaders,
+        'content-length': String(length),
+        'content-range': `bytes ${start}-${end}/${total}`,
+      })
+    }
+    if (req.method === 'HEAD') { res.end(); return }
+
+    // 流式发送：不把整份音频读进内存，也不占住事件循环。
+    // 浏览器切换录音会中止旧请求，这里跟着销毁读流，避免后台空转读盘。
+    const stream = createReadStream(rec.file, { start, end })
+    const cleanup = (): void => { stream.destroy() }
+    res.on('close', cleanup)
+    stream.on('error', () => {
+      try { res.destroy() } catch { /* 已经结束 */ }
+    })
+    stream.pipe(res)
   })
 
   /* ---------------- 本地转写 ---------------- */
@@ -401,9 +504,19 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
       try {
         const who = rec.contact ?? rec.fullNumber ?? rec.callerNo ?? ''
         const got = await deps.summarize(detail.transcript ?? '', { who, callType: rec.callType, startTime: rec.startTime })
+        // 本地模型与讯飞给同一套多视图：报告 / 思维导图 / 实时摘要 / 一句话。
+        // summary 仍取报告正文，保证搜索、导出、列表这些老路径照常可用。
+        const views = got.views
+        const report = (got.summary ?? views?.report ?? '').trim()
+        if (report === '' && views === undefined) {
+          // 模型没吐出可解析内容时不能把原有纪要抹掉，明确报失败并保留旧内容
+          throw new Error('模型没有返回可用内容，已保留原纪要')
+        }
         store.saveDetail({
-          ...store.detail(id), id, sumStatus: 'done', summary: got.summary,
+          ...store.detail(id), id, sumStatus: 'done',
+          summary: report,
           todos: normTodos(got.todos), error: '', summarySource: got.model,
+          ...(views !== undefined ? { views, viewsSource: 'local' as const } : {}),
         })
         rec.hasSummary = true
         rec.todoCount = (got.todos ?? []).length
@@ -416,6 +529,59 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
   }
 
   const runSummary = (id: string): void => { void doSummary(id).catch(() => {}) }
+
+  /** 提取待办时可用的正文：报告优先，其次老纪要，再补各议题要点。 */
+  const todosTextOf = (id: string): string => {
+    const det = store.detail(id)
+    const views = det.views ?? det.viaimViews
+    const parts: string[] = []
+    const report = (views?.report ?? '').trim()
+    if (report !== '') parts.push(report)
+    else if ((det.summary ?? '').trim() !== '') parts.push((det.summary ?? '').trim())
+    for (const topic of views?.realtime ?? []) {
+      const content = (topic.content ?? '').trim()
+      if (content !== '') parts.push(`${topic.title === '' ? '' : `${topic.title}\n`}${content}`)
+    }
+    return parts.join('\n\n').trim()
+  }
+
+  /**
+   * 用本地模型从纪要正文里提取「我方待办」。讯飞的 todo_list 常常是空数组，
+   * 但报告里有「后续安排」小节，所以补这一步；只读文本，不碰音频。
+   * 返回最终待办条数；已有待办且 onlyIfEmpty 时直接返回。
+   */
+  const runTodoExtract = async (id: string, onlyIfEmpty = true): Promise<number> => {
+    if (deps.extractTodos === undefined) return (store.detail(id).todos ?? []).length
+    const rec = store.get(id)
+    if (rec === undefined) return 0
+    const existing = store.detail(id).todos ?? []
+    if (onlyIfEmpty && existing.length > 0) return existing.length
+    const text = todosTextOf(id)
+    if (text === '') return existing.length
+    const who = rec.contact ?? rec.fullNumber ?? rec.callerNo ?? ''
+    const got = await deps.extractTodos(text, { who, callType: rec.callType, startTime: rec.startTime })
+    if (got.todos.length === 0) return existing.length
+    const todos = got.todos.map((t) => ({ text: t, done: existing.find((o) => o.text === t)?.done === true }))
+    store.saveDetail({ ...store.detail(id), id, todos, todosSource: 'local', error: '' })
+    const fresh = store.get(id)
+    if (fresh !== undefined) store.upsert({ ...fresh, todoCount: todos.length })
+    return todos.length
+  }
+
+  /** 显式触发：某条录音从纪要里补待办（已有待办时 force 才会重来）。 */
+  route('/api/agentlex-callrec/todos-extract', async (d, b, _r, res) => {
+    const id = String(d.id ?? b.id ?? '')
+    if (store.get(id) === undefined) throw new Error('没有这条录音')
+    if (deps.extractTodos === undefined) throw new Error('宿主的模型服务不可用，无法提取待办')
+    if (todosTextOf(id) === '') throw new Error('这条录音还没有可用的纪要正文')
+    const key = `todos:${id}`
+    if (inflight.has(key)) { ok(res, { running: true }); return }
+    inflight.add(key)
+    try {
+      const count = await runTodoExtract(id, b.force !== true && d.force !== 'true')
+      ok(res, { extracted: count, running: false })
+    } finally { inflight.delete(key) }
+  })
 
   route('/api/agentlex-callrec/summary', async (d, b, _r, res) => {
     const id = String(d.id ?? b.id ?? '')

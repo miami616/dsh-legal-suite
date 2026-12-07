@@ -29,6 +29,7 @@ import { syncViaim, viaimAvailability, type ViaimKind } from './viaim.ts'
 import { createCallRecStore, resolveDataDir, resolveRecordingsDir } from './store/callrec-store.ts'
 import { makeRoutes, type RouteDeps } from './routes.ts'
 import { installSettingsSection } from '../../shared/settings-adapter.ts'
+import type { CallSummaryViews } from './store/types.ts'
 
 export const name = 'dsh-legal-suite/callrec'
 
@@ -108,8 +109,51 @@ function disposeSurface(owner: object): void {
   }
 }
 
+/** 解析「提取待办」的模型输出：兼容纯数组、{todos:[]} 与代码围栏。 */
+export function parseTodoList(raw: string): string[] {
+  const text = String(raw ?? '').trim().replace(/^```(?:json)?/i, '').replace(/```$/, '').trim()
+  const slice = (open: string, close: string): string | undefined => {
+    const a = text.indexOf(open)
+    const b = text.lastIndexOf(close)
+    return a >= 0 && b > a ? text.slice(a, b + 1) : undefined
+  }
+  const arr = slice('[', ']')
+  if (arr !== undefined) {
+    try {
+      const parsed: unknown = JSON.parse(arr)
+      if (Array.isArray(parsed)) {
+        return [...new Set(parsed
+          .map((x) => typeof x === 'string' ? x : String((x as { text?: unknown })?.text ?? ''))
+          .map((x) => x.trim())
+          .filter((x) => x !== ''))]
+      }
+    } catch { /* 继续尝试对象形式 */ }
+  }
+  const obj = slice('{', '}')
+  if (obj !== undefined) {
+    try {
+      const parsed = JSON.parse(obj) as { todos?: unknown }
+      if (Array.isArray(parsed.todos)) {
+        return [...new Set(parsed.todos.map((x) => String(x).trim()).filter((x) => x !== ''))]
+      }
+    } catch { /* 落到下面 */ }
+  }
+  // 既没有数组也没有对象：只有确实带列表标记时才按行兜底，
+  // 否则模型的一句解释（「没有需要跟进的事项」）会被当成待办，属于编造。
+  const lines = text.split('\n').map((line) => line.trim()).filter((line) => line !== '')
+  const marked = lines.filter((line) => /^(?:[-*•]|\d+[.、)])\s*/.test(line))
+  if (marked.length === 0) return []
+  return [...new Set(marked
+    .map((line) => line.replace(/^(?:[-*•]|\d+[.、)])\s*/, '').trim())
+    .filter((line) => line !== '' && line !== '[]'))]
+}
+
 /** 从模型输出里抠出 JSON（容忍 ```json 围栏与前后废话）。 */
-export function parseSummaryJson(raw: string): { summary?: string; todos?: string[] } {
+export function parseSummaryJson(raw: string): {
+  summary?: string
+  todos?: string[]
+  views?: CallSummaryViews
+} {
   const text = String(raw ?? '').trim()
   const fenced = text.replace(/^```(?:json)?/i, '').replace(/```$/, '').trim()
   const start = fenced.indexOf('{')
@@ -122,10 +166,53 @@ export function parseSummaryJson(raw: string): { summary?: string; todos?: strin
       const todos = Array.isArray(todosRaw)
         ? todosRaw.map((x) => String(x)).filter((x) => x.trim() !== '')
         : undefined
-      if (summary !== undefined || todos !== undefined) return { summary, todos }
+      const views = parseSummaryViews(j)
+      if (summary !== undefined || todos !== undefined || views !== undefined) {
+        // 有报告就把它当主纪要，兼容只认 summary 的老路径（搜索/导出/列表）
+        return { summary: summary ?? views?.report, todos, views }
+      }
     } catch { /* 落到下面的兜底 */ }
   }
   return { summary: text === '' ? undefined : text, todos: [] }
+}
+
+/** `mm:ss` / `1:02:03` → 毫秒；纯数字按秒。失败返回 undefined。 */
+function clockToMs(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return Math.round(value * 1000)
+  const text = String(value ?? '').trim()
+  if (text === '') return undefined
+  const parts = text.split(':').map((x) => Number(x))
+  if (parts.some((x) => !Number.isFinite(x))) return undefined
+  if (parts.length === 2) return Math.round((parts[0] * 60 + parts[1]) * 1000)
+  if (parts.length === 3) return Math.round((parts[0] * 3600 + parts[1] * 60 + parts[2]) * 1000)
+  return undefined
+}
+
+/** 把模型给的 report / mind / overview / topics 归一成多视图；一项都没有时返回 undefined。 */
+function parseSummaryViews(j: Record<string, unknown>): CallSummaryViews | undefined {
+  const str = (v: unknown): string => typeof v === 'string' ? v.trim() : ''
+  // 只认显式的多视图字段；不能拿老格式的 summary 冒充 report，
+  // 否则「补全多视图」的筛选会以为老录音已经有视图而跳过。
+  const report = str(j.report)
+  const mind = str(j.mind) || str(j.mindmap)
+  const overview = str(j.overview)
+  const topicsRaw = Array.isArray(j.topics) ? j.topics : (Array.isArray(j.realtime) ? j.realtime : [])
+  const realtime = topicsRaw
+    .map((t) => {
+      const o = (t ?? {}) as Record<string, unknown>
+      const content = str(o.content)
+      if (content === '') return null
+      const startMs = clockToMs(o.start ?? o.startMs)
+      const endMs = clockToMs(o.end ?? o.endMs)
+      return { title: str(o.title), content, ...(startMs !== undefined ? { startMs } : {}), ...(endMs !== undefined ? { endMs } : {}) }
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null)
+  const views: CallSummaryViews = {}
+  if (report !== '') views.report = report
+  if (mind !== '') views.mind = mind
+  if (overview !== '') views.overview = overview
+  if (realtime.length > 0) views.realtime = realtime
+  return Object.keys(views).length === 0 ? undefined : views
 }
 
 /** 下载命令：settings → meta.json 的 downloadCommand（本机自定义，不进包）。 {url} 占位。 */
@@ -308,22 +395,35 @@ function applyInner(ctx: Context, config: Config = {}): void {
     const summarize = async (
       transcript: string,
       meta: { who: string; callType: string; startTime: string },
-    ): Promise<{ summary?: string; todos?: string[]; model?: string }> => {
+    ): Promise<{ summary?: string; todos?: string[]; model?: string; views?: CallSummaryViews }> => {
       if (llm === undefined) throw new Error('宿主的模型服务不可用（llm）')
       const sel = defaultModel?.currentSelection()
       if (sel === undefined) throw new Error('没有可用的默认模型')
       const provider = (value.summaryProvider ?? '').trim() || sel.provider
       const modelId = (value.summaryModel ?? '').trim() || sel.model
+      // 逐字稿若带 [mm:ss]，议题才能落到时间轴上；没有就当纯文本处理，不要编时间
+      const hasClock = /\[\d{2}:\d{2}\]/.test(transcript)
       const system = [
-        '你是律师的通话整理助手。用户会给你一段电话通话的逐字稿（语音识别结果，可能有错别字）。',
-        '请输出严格的 JSON，不要任何解释文字，格式：',
-        '{"summary": "要点纪要", "todos": ["待办1", "待办2"]}',
-        '要求：',
-        '1. summary 用 3-6 条分行要点，保留双方的关键事实、金额、期限、人名、地点、结论；',
-        '2. todos 只提取「我方需要做的事」，每条一句、可执行、带时间/对象等要素；没有就给空数组；',
-        '3. 不要编造逐字稿里没有的信息；识别明显存疑的地方标注「（待核）」；',
-        '4. 如果下面给了「案源目录」，且某条待办明显归属某个案件/非诉项目，就在该条待办末尾用「（关联：名称）」标出；归属不明就不要标，绝不硬凑。',
-        '5. 逐字稿若已带「说话人1/说话人2」标记，summary 里请用「对方」「我方」这类角色表述，并在不确定时写「对方（待核）」。',
+        '你是律师的通话/会议整理助手。用户会给你一段逐字稿（语音识别结果，可能有错别字）。',
+        '请输出严格的 JSON，不要任何解释文字。格式：',
+        '{',
+        '  "overview": "一句话概括这段沟通（30-60 字）",',
+        '  "report": "结构化报告（Markdown）",',
+        '  "mind": "思维导图（层级 Markdown）",',
+        '  "topics": [{"title": "议题名", "start": "mm:ss", "end": "mm:ss", "content": "该议题要点（Markdown）"}],',
+        '  "todos": ["待办1", "待办2"]',
+        '}',
+        '各字段要求：',
+        '1. report：用「## 小节标题」分 2-5 个小节，每节下用「- 」列要点。覆盖沟通结论、关键事实（金额、期限、人名、地点）、争议与风险、后续安排。',
+        '2. mind：层级必须严格用标题级别表示——第一行「# 一句话主题」，其下「## 大议题」（2-5 个），每个大议题下「### 具体事项」，「### 」下如需更细事实用「#### 」。不要用列表符号，只用标题层级。',
+        '3. topics：按沟通推进顺序切分议题，每段配 title 与该段要点 content（content 内可用「##### 小节名」加「- 要点」）。',
+        hasClock
+          ? '   逐字稿每行开头有 [mm:ss]，start/end 就用该议题在逐字稿中的起止时间，写成 "mm:ss"；只覆盖该议题实际出现的行。'
+          : '   逐字稿没有时间信息，topics 里不要写 start/end 字段。',
+        '4. todos：只提取「我方需要做的事」，每条一句、可执行、尽量带时间与对象；没有就给空数组。',
+        '5. 不要编造逐字稿里没有的信息；识别明显存疑处标注「（待核）」。',
+        '6. 若给出「案源目录」，且某条待办明显归属某案件/非诉项目，在该条末尾用「（关联：名称）」标出；归属不明就不标。',
+        '7. 逐字稿若带「说话人1/说话人2」标记，正文用「对方」「我方」表述；不确定时写「对方（待核）」。',
       ].join('\n')
       const cat = await catalog()
       const user = [
@@ -339,13 +439,62 @@ function applyInner(ctx: Context, config: Config = {}): void {
         model: modelId,
         system,
         messages: [{ role: 'user', content: [{ type: 'text', text: user }] }],
-        maxTokens: 1600,
+        // 报告 + 思维导图 + 分议题要点比原来的一份纪要长得多，给足预算
+        maxTokens: 3200,
         temperature: 0.2,
       })
       for await (const chunk of stream) {
         if (chunk.type === 'text-delta' && typeof chunk.text === 'string') out += chunk.text
       }
       return { ...parseSummaryJson(out), model: `${provider}/${modelId}` }
+    }
+
+    /**
+     * 从已有纪要正文里提取「我方待办」。
+     *
+     * 讯飞的 todo_list 对很多会议/通话是空的，但报告与分议题里往往写了「后续安排」。
+     * 这一步只读文本、只跑本地模型，不碰音频，也不重新转写。
+     */
+    const extractTodos = async (
+      text: string,
+      meta: { who: string; callType: string; startTime: string },
+    ): Promise<{ todos: string[]; model?: string }> => {
+      if (llm === undefined) throw new Error('宿主的模型服务不可用（llm）')
+      const sel = defaultModel?.currentSelection()
+      if (sel === undefined) throw new Error('没有可用的默认模型')
+      const provider = (value.summaryProvider ?? '').trim() || sel.provider
+      const modelId = (value.summaryModel ?? '').trim() || sel.model
+      const system = [
+        '你是律师助理。给你一份通话/会议纪要，请提取「我方需要做的事」，输出严格 JSON 数组，例如 ["下周一核实款项到账"]。',
+        '规则：',
+        '1. 只提取需要我方（律师或委托人）去执行的动作；对方要做的事、纯信息陈述、结论判断都不要。',
+        '2. 每条一句话，尽量带时间与对象，例如「周三前把方案发给对方代理人」。',
+        '3. 只依据给定内容，不补充、不推测、不重复；同一件事只出现一次。',
+        '4. 一条都没有就输出 []，不要为了凑数编造。',
+        '5. 不要输出任何解释文字或代码围栏。',
+      ].join('\n')
+      const user = [
+        `通话时间：${meta.startTime}`,
+        `方向：${meta.callType}`,
+        `对方：${meta.who}`,
+        `\n纪要正文：\n${text}`,
+      ].join('\n')
+      let out = ''
+      const stream = llm.stream({
+        provider,
+        model: modelId,
+        system,
+        messages: [{ role: 'user', content: [{ type: 'text', text: user }] }],
+        maxTokens: 800,
+        temperature: 0.1,
+      })
+      for await (const chunk of stream) {
+        if (chunk.type === 'text-delta' && typeof chunk.text === 'string') out += chunk.text
+      }
+      // 空输出说明模型没跑起来（或没有可用凭据），要和「确实没有待办」区分开，
+      // 否则界面会误报「没有需要跟进的事项」。
+      if (String(out).trim() === '') throw new Error(`模型没有返回内容（${provider}/${modelId}），检查默认模型是否可用`)
+      return { todos: parseTodoList(out), model: `${provider}/${modelId}` }
     }
 
     const taskApi = async (path: string, body: unknown): Promise<unknown> => {
@@ -399,6 +548,7 @@ function applyInner(ctx: Context, config: Config = {}): void {
       store,
       transcribe,
       summarize,
+      extractTodos,
       taskApi,
       asrProvider: speech !== undefined ? 'dsh' : 'whisper',
       localAsrName: funasrReady ? 'funasr-sensevoice' : (speech !== undefined ? 'DSH 本地模型' : 'whisper'),
@@ -584,7 +734,9 @@ function runWhisper(file: string, language: string, model: string): Promise<stri
       file,
       '--model', process.env.CALLREC_WHISPER_MODEL ?? model,
       '--language', language,
-      '--output_format', 'txt',
+      // json 而不是 txt：要拿分段起止时间，才能像云端识别那样给逐字稿打 [mm:ss]，
+      // 「实时摘要」的议题时间轴也依赖它；纯 txt 没有任何时间信息。
+      '--output_format', 'json',
       '--output_dir', outDir,
       '--verbose', 'False',
       '--fp16', 'False',
@@ -600,10 +752,15 @@ function runWhisper(file: string, language: string, model: string): Promise<stri
     child.on('close', (code) => {
       clearTimeout(timer)
       try {
-        const base = join(outDir, `${String(file).split('/').pop() ?? ''}`.replace(/\.wav$/i, '') + '.txt')
-        if (existsSync(base)) {
-          const text = readFileSync(base, 'utf8').trim()
-          resolve(text)
+        const base = join(outDir, `${String(file).split('/').pop() ?? ''}`.replace(/\.wav$/i, ''))
+        const jsonPath = `${base}.json`
+        if (existsSync(jsonPath)) {
+          resolve(formatWhisperJson(readFileSync(jsonPath, 'utf8')))
+          return
+        }
+        const txtPath = `${base}.txt`
+        if (existsSync(txtPath)) {
+          resolve(readFileSync(txtPath, 'utf8').trim())
           return
         }
         reject(new Error(`whisper 退出码 ${String(code)}：${err.slice(-300)}`))
@@ -612,6 +769,26 @@ function runWhisper(file: string, language: string, model: string): Promise<stri
       }
     })
   })
+}
+
+/** whisper 的 json 分段 → `[mm:ss] 文本` 逐行，与云端识别的逐字稿格式对齐。 */
+export function formatWhisperJson(raw: string): string {
+  try {
+    const parsed = JSON.parse(raw) as { segments?: Array<{ start?: number; text?: string }>; text?: string }
+    const segs = Array.isArray(parsed.segments) ? parsed.segments : []
+    const lines = segs
+      .map((s) => {
+        const text = String(s.text ?? '').trim()
+        if (text === '') return ''
+        const total = Math.max(0, Math.floor(Number(s.start ?? 0)))
+        return `[${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}] ${text}`
+      })
+      .filter((x) => x !== '')
+    if (lines.length > 0) return lines.join('\n')
+    return String(parsed.text ?? '').trim()
+  } catch {
+    return ''
+  }
 }
 
 /** agent 侧工具：查录音列表 / 读单条录音的逐字稿与纪要。 */

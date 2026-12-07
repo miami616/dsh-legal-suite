@@ -1,5 +1,5 @@
 import React from 'react'
-import { ArchiveRestore, CheckCircle2, FolderSearch, KeyRound, LoaderCircle, LogIn, ScanSearch, Send, Settings2, ShieldCheck, Trash2, Wrench } from 'lucide-react'
+import { ArchiveRestore, CheckCircle2, FolderSearch, KeyRound, LoaderCircle, LogIn, NotebookText, ScanSearch, Send, Settings2, ShieldCheck, Trash2, Wrench } from 'lucide-react'
 import { CallRecDialog } from './CallRecDialog.tsx'
 
 export interface CallRecConfigState {
@@ -134,14 +134,16 @@ interface MaintenanceDialogProps {
   onScan: () => void
   onPreview: () => void
   onApply: () => void
+  onBackfill: () => void
 }
 
-export function CallRecMaintenanceDialog({ busy, repairReady, report, onClose, onScan, onPreview, onApply }: MaintenanceDialogProps): React.ReactElement {
+export function CallRecMaintenanceDialog({ busy, repairReady, report, onClose, onScan, onPreview, onApply, onBackfill }: MaintenanceDialogProps): React.ReactElement {
   return (
     <CallRecDialog title="录音库维护" description="扫描新文件，并在移动任何文件之前预览整理结果。" onClose={onClose} wide>
       <div className="cr-maintenance-grid">
         <section><span className="cr-maintenance-icon"><FolderSearch size={20} /></span><h3>收录本地音频</h3><p>扫描录音目录，新文件会按既有规则归档，并进入转写与纪要流水线。</p><button type="button" className="cr-button" disabled={busy !== ''} onClick={onScan}>{busy === 'scan' ? <LoaderCircle className="cr-spin" size={15} /> : <ScanSearch size={15} />}{busy === 'scan' ? '正在扫描' : '扫描本地目录'}</button></section>
         <section><span className="cr-maintenance-icon"><Wrench size={20} /></span><h3>整理命名与归位</h3><p>统一文件名、补全方向与号码、恢复可识别文件并隔离重复项。只移动，不硬删。</p><button type="button" className="cr-button" disabled={busy !== '' || !repairReady} title={repairReady ? '先检查，不移动文件' : '需要重启测试宿主后使用'} onClick={onPreview}>{busy === 'repair-preview' ? <LoaderCircle className="cr-spin" size={15} /> : <Wrench size={15} />}{busy === 'repair-preview' ? '正在检查' : '检查整理项'}</button></section>
+        <section><span className="cr-maintenance-icon"><NotebookText size={20} /></span><h3>补全纪要视图</h3><p>本地识别的录音按同一套结构重生成报告、思维导图与分议题摘要；一次 20 条，后台串行执行。</p><button type="button" className="cr-button" disabled={busy !== ''} onClick={onBackfill}>{busy === 'backfill' ? <LoaderCircle className="cr-spin" size={15} /> : <NotebookText size={15} />}{busy === 'backfill' ? '正在排队' : '补全 20 条'}</button></section>
       </div>
       {!repairReady && <p className="cr-field-help">当前宿主尚未提供文件状态信息，维护功能已暂停，重启后可用。</p>}
       {report !== null && (

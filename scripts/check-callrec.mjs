@@ -27,6 +27,9 @@ import http from 'node:http'
 import { spawnSync } from 'node:child_process'
 import { createCallRecStore } from '../lib/domains/callrec/store/callrec-store.js'
 import { searchCallRecordings } from '../lib/domains/callrec/search.js'
+import { layoutMind, mindTextWidth, parseMind } from '../lib/domains/callrec/mind-layout.js'
+import { formatWhisperJson, parseSummaryJson, parseTodoList } from '../lib/domains/callrec/index.js'
+import { parseByteRange } from '../lib/domains/callrec/range.js'
 
 /* ---------------- 测试素材 ---------------- */
 
@@ -172,6 +175,162 @@ test('通讯录：姓名拼接与号码反查', () => {
   assert.equal(lookupContact(book, '8613800000001'), '甲')   // 完整号码仍可命中
   assert.equal(lookupContact(book, '3800000001'), undefined) // 后 8 位歧义不猜
   assert.equal(lookupContact(book, '10010'), undefined)
+})
+
+test('待办提取：兼容数组/对象/围栏/换行兜底，去重且不编造', () => {
+  assert.deepEqual(parseTodoList('["下周一核实到账","周三前发方案"]'), ['下周一核实到账', '周三前发方案'])
+  assert.deepEqual(parseTodoList('```json\n{"todos":["联系刘所"]}\n```'), ['联系刘所'])
+  assert.deepEqual(parseTodoList('这里没有事项'), [], '纯文本且无列表时不该硬凑')
+  assert.deepEqual(parseTodoList('[]'), [])
+  // 模型偶尔直接列要点：按行兜底并剥掉序号/项目符号
+  assert.deepEqual(parseTodoList('- 整理会议纪要\n2. 催仲裁材料\n3、发快递'), ['整理会议纪要', '催仲裁材料', '发快递'])
+  // 重复项只留一条
+  assert.deepEqual(parseTodoList('["同一件事","同一件事"]'), ['同一件事'])
+})
+
+/* ---------------- 音频 Range 解析 ---------------- */
+
+test('音频 Range：整份/区间/后缀三种形式，越界给 416', () => {
+  assert.equal(parseByteRange(undefined, 1000), null, '无 Range 头按整份处理')
+  assert.equal(parseByteRange('', 1000), null)
+  assert.deepEqual(parseByteRange('bytes=0-', 1000), { start: 0, end: 999 }, 'bytes=0- 要覆盖到末尾')
+  assert.deepEqual(parseByteRange('bytes=0-1023', 100000), { start: 0, end: 1023 }, '浏览器起播常要 1KB 头')
+  assert.deepEqual(parseByteRange('bytes=500-', 1000), { start: 500, end: 999 })
+  assert.deepEqual(parseByteRange('bytes=200-400', 1000), { start: 200, end: 400 })
+  assert.deepEqual(parseByteRange('bytes=-300', 1000), { start: 700, end: 999 }, '后缀形式取最后 300 字节')
+  assert.deepEqual(parseByteRange('bytes=-5000', 1000), { start: 0, end: 999 }, '后缀大于文件时从头开始')
+  // 拖动到文件末尾之后
+  assert.equal(parseByteRange('bytes=1000-', 1000), 'unsatisfiable')
+  assert.equal(parseByteRange('bytes=2000-3000', 1000), 'unsatisfiable')
+  assert.equal(parseByteRange('bytes=400-200', 1000), 'unsatisfiable', '起点大于终点')
+  // 无法识别的头不当成错误，退回整份
+  assert.equal(parseByteRange('items=0-10', 1000), null)
+  assert.equal(parseByteRange('bytes=abc', 1000), null)
+  // 多段只取第一段
+  assert.deepEqual(parseByteRange('bytes=0-10,20-30', 1000), { start: 0, end: 10 })
+  // 空文件
+  assert.equal(parseByteRange('bytes=0-', 0), null)
+})
+
+/* ---------------- 本地模型多视图与时间戳 ---------------- */
+
+test('本地纪要：解析出报告/思维导图/实时摘要，并兼容只有 summary 的老输出', () => {
+  const raw = JSON.stringify({
+    overview: '一通关于付款的通话',
+    report: '## 结论\n- 下周付款',
+    mind: '# 通话纪要\n## 付款\n### 时间\n#### 下周三前',
+    topics: [
+      { title: '确认付款', start: '00:12', end: '01:20', content: '##### 要点\n- 下周付' },
+      { title: '开票', start: '01:20', end: '02:05', content: '- 抬头不变' },
+    ],
+    todos: ['下周一核实到账'],
+  })
+  const got = parseSummaryJson(raw)
+  assert.ok(got.views, '应解析出多视图')
+  assert.equal(got.views.report, '## 结论\n- 下周付款')
+  assert.ok(got.views.mind.includes('## 付款'))
+  assert.equal(got.views.overview, '一通关于付款的通话')
+  assert.equal(got.views.realtime.length, 2)
+  assert.equal(got.views.realtime[0].startMs, 12000, 'mm:ss 应转成毫秒')
+  assert.equal(got.views.realtime[0].endMs, 80000)
+  assert.equal(got.views.realtime[1].title, '开票')
+  assert.equal(got.summary, '## 结论\n- 下周付款', '报告要同时作为主纪要供搜索/导出使用')
+  assert.deepEqual(got.todos, ['下周一核实到账'])
+
+  // 老格式：只有 summary + todos，不应丢
+  const legacy = parseSummaryJson('{"summary": "旧的要点纪要", "todos": ["回电"]}')
+  assert.equal(legacy.summary, '旧的要点纪要')
+  assert.deepEqual(legacy.todos, ['回电'])
+  assert.equal(legacy.views, undefined)
+
+  // 模型没给时间时不能凭空造时间
+  const noClock = parseSummaryJson(JSON.stringify({ topics: [{ title: 'A', content: '- x' }] }))
+  assert.equal(noClock.views.realtime[0].startMs, undefined)
+
+  // 围栏与前后废话都要容忍
+  const fenced = parseSummaryJson('好的，结果如下：\n```json\n{"summary":"x"}\n```\n以上。')
+  assert.equal(fenced.summary, 'x')
+})
+
+test('本地识别：whisper 分段带出 [mm:ss]，与云端逐字稿格式一致', () => {
+  const json = JSON.stringify({ segments: [
+    { start: 0, text: '喂，你好。' },
+    { start: 75, text: ' 说正事。 ' },
+    { start: 130, text: '' },
+  ] })
+  const text = formatWhisperJson(json)
+  assert.equal(text, '[00:00] 喂，你好。\n[01:15] 说正事。')
+  assert.equal(formatWhisperJson(JSON.stringify({ text: '纯文本' })), '纯文本', '无分段时回退全文')
+  assert.equal(formatWhisperJson('不是 JSON'), '')
+})
+
+/* ---------------- 思维导图布局（纯函数） ---------------- */
+
+const MIND_SAMPLE = `# 公司清算工作调度会议纪要
+
+## 资产评估与报告出具
+### 搬迁进度确认
+#### 大部分资产已完成搬运（约90%）
+#### 剩余未搬物品包括赵总办公室电子设备
+### 评估报告安排
+#### 黄总负责明日出具正式资产评估报告
+
+## 审计报告调整事宜
+### 社保补缴对报表的影响
+#### 员工五险一金补缴将导致货币资金减少
+
+## 后续工作安排
+### 资产清算方案制定
+#### 待资产评估报告和审计报告正式出具后启动`
+
+test('思维导图：Markdown 层级解析成树，单顶层标题提为根', () => {
+  const root = parseMind(MIND_SAMPLE)
+  assert.ok(root)
+  assert.equal(root.text, '公司清算工作调度会议纪要')
+  assert.equal(root.children.length, 3, '应有 3 个一级分支')
+  assert.deepEqual(root.children.map((c) => c.text), ['资产评估与报告出具', '审计报告调整事宜', '后续工作安排'])
+  assert.equal(root.children[0].children.length, 2, '第一个分支下应有 2 个子节点')
+  assert.equal(parseMind('没有标题的纯文本'), null, '无标题应返回 null')
+})
+
+test('思维导图：布局出节点与连线，分层渲染、深层转要点', () => {
+  const laid = layoutMind(MIND_SAMPLE)
+  assert.ok(laid)
+  // 根 + 3 分支 + 4 个子节点 = 8 个可见节点；#### 层级不渲染，转成 points
+  assert.equal(laid.nodes.length, 8, `可见节点数 ${laid.nodes.length}`)
+  assert.equal(laid.edges.length, 7, '除根以外每个节点一条连线')
+  assert.equal(laid.renderDepth, 2, '渲染到第 3 层（根+两级）')
+
+  const root = laid.nodes.find((n) => n.depth === 0)
+  assert.equal(root.text, '公司清算工作调度会议纪要')
+  const branches = laid.nodes.filter((n) => n.depth === 1)
+  assert.equal(branches.length, 3)
+  // 同层分支颜色互不相同，便于分辨
+  assert.equal(new Set(branches.map((n) => n.color)).size, 3)
+
+  // 深层要点不丢：点开子节点能看到 #### 内容
+  const sub = laid.nodes.find((n) => n.full === '搬迁进度确认')
+  assert.ok(sub)
+  assert.equal(sub.hasChildren, true, '有更深层级时应可展开')
+  assert.ok(sub.details.some((t) => t.includes('约90%')), `深层要点应进入 details：${sub.details}`)
+
+  // 列坐标递增、行坐标不重叠
+  const cols = [...new Set(laid.nodes.map((n) => n.x))].sort((a, b) => a - b)
+  assert.equal(cols.length, 3, '三级各占一列')
+  const leafYs = laid.nodes.filter((n) => n.depth === 2).map((n) => n.y).sort((a, b) => a - b)
+  for (let i = 1; i < leafYs.length; i += 1) assert.ok(leafYs[i] - leafYs[i - 1] >= 40, '叶子行距不应挤在一起')
+  assert.ok(laid.width > 0 && laid.height > 0)
+})
+
+test('思维导图：长标题截断但保留全文，宽度按截断后计算', () => {
+  const long = '## ' + '很长的议题标题'.repeat(6)
+  const laid = layoutMind(`# 根\n${long}\n### 子`)
+  assert.ok(laid)
+  const node = laid.nodes.find((n) => n.depth === 1)
+  assert.ok(node.text.length <= 20, `显示文本应截断：${node.text.length}`)
+  assert.ok(node.text.endsWith('…'))
+  assert.equal(node.full, '很长的议题标题'.repeat(6), '完整文本要留住给 title 与详情')
+  assert.ok(node.w <= mindTextWidth(node.text) + 1)
 })
 
 /* ---------------- 全库统一搜索 ---------------- */

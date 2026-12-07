@@ -52,6 +52,24 @@ export const callrecApi = {
       'api/agentlex-callrec/viaim-sync',
       { method: 'POST', body: JSON.stringify(opts ?? {}) },
     ),
+  /** 拉取讯飞云端已整理好的纪要（结构化报告/思维导图），替换本地模型那份。 */
+  viaimRefresh: (id: string) =>
+    request<{ updated?: boolean; running?: boolean; summarySource?: string; todoCount?: number }>(
+      'api/agentlex-callrec/viaim-refresh',
+      { method: 'POST', body: JSON.stringify({ id }) },
+    ),
+  /** 批量补全本地录音的多视图纪要（报告/思维导图/实时摘要）。 */
+  summaryBackfill: (opts?: { limit?: number; force?: boolean }) =>
+    request<{ running?: boolean; queued: number; started: number }>(
+      'api/agentlex-callrec/summary-backfill',
+      { method: 'POST', body: JSON.stringify(opts ?? {}) },
+    ),
+  /** 从纪要正文里用本地模型提取「我方待办」（讯飞 todo_list 为空时兜底）。 */
+  todosExtract: (id: string, force = false) =>
+    request<{ extracted?: number; running?: boolean }>(
+      'api/agentlex-callrec/todos-extract',
+      { method: 'POST', body: JSON.stringify({ id, force }) },
+    ),
   repair: (dryRun = false) =>
     request<{ total: number; renamed: number; recovered: number; unmatched: number; unrecognized: number; duplicates: number; missing: number; dryRun: boolean }>(
       'api/agentlex-callrec/repair',

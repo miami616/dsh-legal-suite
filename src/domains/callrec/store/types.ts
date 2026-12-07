@@ -66,6 +66,35 @@ export interface TodoItem {
   done?: boolean
 }
 
+/** 实时摘要的一个议题分段（带起止毫秒；本地识别无时间信息时可为空）。 */
+export interface CallTopic {
+  title: string
+  content: string
+  startMs?: number
+  endMs?: number
+}
+
+/** 旧名保留：讯飞来源的议题分段。 */
+export type ViaimRealtimeTopic = CallTopic
+
+/**
+ * 多视图纪要：报告 / 思维导图 / 实时摘要 / 一句话。
+ * 讯飞来源由云端生成，本地识别由本地模型生成，两者结构一致，UI 用同一套视图切换。
+ */
+export interface CallSummaryViews {
+  /** 结构化报告（Markdown） */
+  report?: string
+  /** 思维导图（层级 Markdown：# 根 / ## 分支 / ### 子议题 / #### 要点） */
+  mind?: string
+  /** 实时摘要（按议题分段，可带时间） */
+  realtime?: CallTopic[]
+  /** 一句话摘要 */
+  overview?: string
+}
+
+/** 旧名保留：讯飞多视图字段。 */
+export type ViaimViews = CallSummaryViews
+
 /** 一条录音的旁车数据（全部由本地 DSH 生成，不经过云犀）。 */
 export interface CallDetail {
   id: string
@@ -79,10 +108,20 @@ export interface CallDetail {
   summary?: string
   /** 从纪要里拆出的待办 */
   todos?: TodoItem[]
+  /** 待办来源：viaim=讯飞直接给出，local=从纪要正文由本地模型提取 */
+  todosSource?: 'viaim' | 'local'
   /** 识别来源标注，如「本地 · funasr」「云端 · qwen-audio-3.1-asr-flash」 */
   asrSource?: string
   /** 纪要所用模型 */
   summarySource?: string
+  /** 采用讯飞云端纪要时，被替换下来的本地模型纪要备份（可回溯，不展示） */
+  localSummaryBackup?: string
+  /** 多视图纪要（报告/思维导图/实时摘要/一句话），讯飞与本地模型共用 */
+  views?: CallSummaryViews
+  /** 多视图由谁生成：viaim=讯飞云端，local=本地模型 */
+  viewsSource?: 'viaim' | 'local'
+  /** 旧字段（0.3.17 早期版本写的讯飞视图），读取时作为 views 的兜底 */
+  viaimViews?: CallSummaryViews
   /** 最近一次失败原因 */
   error?: string
   updatedAt?: string

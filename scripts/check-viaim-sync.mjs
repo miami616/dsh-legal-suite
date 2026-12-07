@@ -20,7 +20,7 @@ import { spawnSync } from 'node:child_process'
 import test from 'node:test'
 
 import {
-  kindFromViaim, loadViaimSyncState, saveViaimSyncState, syncViaim, viaimSyncPath, viaimTempName,
+  kindFromViaim, loadViaimSyncState, pickViaimSummary, saveViaimSyncState, syncViaim, viaimSyncPath, viaimTempName,
 } from '../lib/domains/callrec/viaim.js'
 import { createCallRecStore } from '../lib/domains/callrec/store/callrec-store.js'
 
@@ -28,14 +28,16 @@ import { createCallRecStore } from '../lib/domains/callrec/store/callrec-store.j
 
 const root = mkdtempSync(join(tmpdir(), 'viaim-check-'))
 
-/** 造一段真实可解析的 mp3；没有 ffmpeg 就返回 undefined（相关用例跳过）。 */
-function makeMp3(path) {
-  const r = spawnSync('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=2', '-ar', '16000', '-ac', '1', '-b:a', '24k', path], { encoding: 'utf8' })
+/** 造一段真实可解析的 mp3；没有 ffmpeg 就返回 false（相关用例跳过）。 */
+function makeMp3(path, freq) {
+  const r = spawnSync('ffmpeg', ['-y', '-f', 'lavfi', '-i', `sine=frequency=${freq}:duration=2`, '-ar', '16000', '-ac', '1', '-b:a', '24k', path], { encoding: 'utf8' })
   return r.status === 0 && existsSync(path)
 }
 
-const audioPath = join(root, 'sample.mp3')
-const hasAudio = makeMp3(audioPath)
+// 通话与现场用不同频率 → 不同字节 → 不同内容哈希，避免被内容级去重判成同一条
+const audioPath = join(root, 'call.mp3')
+const audioPathLive = join(root, 'live.mp3')
+const hasAudio = makeMp3(audioPath, 440) && makeMp3(audioPathLive, 880)
 
 /** 假 CLI：按 argv 响应 record list / record detail / auth status。 */
 function makeFakeCli(dir, options) {
@@ -65,7 +67,7 @@ if (cmd === 'record detail') {
   }
   out({ ok: true, data: {
     record_id: rid, title: 'x', duration: 2000,
-    url: ${JSON.stringify(options.audioUrl ?? '')},
+    url: (() => { const base = ${JSON.stringify(options.audioUrl ?? '')}; return base === '' ? '' : base.replace(/\\/$/, '') + '/' + (rid.startsWith('live') ? 'live' : 'call') + '.mp3' })(),
     url_expire_time: Date.now() + 3600000,
     // 讯飞云端已转好的逐字稿：本地不该再跑 ASR
     text_section_list: [
@@ -73,8 +75,17 @@ if (cmd === 'record detail') {
       { content: '我是李秘。', role_id: 'r2', role_name: '', start_time: 1500 },
       { content: '说正事。', role_id: 'r1', role_name: '', start_time: 3000 },
     ],
-    summary: '', overview: '一通测试通话', todo_list: [],
+    summary: '', st: '### 核心概要\\n这是讯飞整理好的报告正文', mind: '# 思维导图纪要', overview: '一通测试通话', todo_list: [],
+    muti_summary_list: [{ name: '实时摘要', summary_id: 'rt0001', type: 'realtime' }],
   } })
+}
+if (cmd === 'record summary') {
+  const sub = args[2]
+  if (sub === 'versions') out({ ok: true, data: { muti_summary_list: [{ name: '实时摘要', summary_id: 'rt0001', type: 'realtime' }] } })
+  if (sub === 'version-detail') out({ ok: true, data: { summary_id: flag('summary-id'), name: '实时摘要', summary: JSON.stringify([
+    { title: '议题一', content: '##### 要点\\n- 第一条', start_time: 1000, end_time: 60000 },
+    { title: '议题二', content: '##### 要点\\n- 第二条', start_time: 60000, end_time: 120000 },
+  ]) } })
 }
 out({ ok: false, message: 'unexpected command: ' + cmd })
 `
@@ -83,16 +94,17 @@ out({ ok: false, message: 'unexpected command: ' + cmd })
   return path
 }
 
-/** 起一个本地音频服务，模拟 OSS 直链。 */
-function serveAudio(file) {
+/** 起一个本地音频服务，模拟 OSS 直链；按路径区分通话/现场两段不同音频。 */
+function serveAudio() {
   return new Promise((resolve) => {
     const server = http.createServer((req, res) => {
       // 故意让 HEAD 403，复刻 OSS 预签名直链的行为
       if (req.method === 'HEAD') { res.writeHead(403); res.end(); return }
+      const file = (req.url ?? '').includes('live') ? audioPathLive : audioPath
       res.writeHead(200, { 'content-type': 'audio/mpeg' })
       res.end(readFileSync(file))
     })
-    server.listen(0, '127.0.0.1', () => resolve({ server, url: `http://127.0.0.1:${server.address().port}/a.mp3` }))
+    server.listen(0, '127.0.0.1', () => resolve({ server, url: `http://127.0.0.1:${server.address().port}` }))
   })
 }
 
@@ -122,6 +134,15 @@ test('类型映射：call→通话，live→会议，media→其它', () => {
   assert.equal(kindFromViaim({ ...base, kind: 'call' }), 'call')
   assert.equal(kindFromViaim({ ...base, kind: 'live' }), 'meeting')
   assert.equal(kindFromViaim({ ...base, kind: 'media' }), 'other')
+})
+
+test('纪要优先级：st 报告 > mind > summary > overview，空字段跳过', () => {
+  assert.equal(pickViaimSummary({ report: '报告', mind: '导图', summary: '纯文本', overview: '一句话' }), '报告')
+  assert.equal(pickViaimSummary({ mind: '导图', summary: '纯文本', overview: '一句话' }), '导图')
+  assert.equal(pickViaimSummary({ summary: '纯文本', overview: '一句话' }), '纯文本')
+  assert.equal(pickViaimSummary({ overview: '一句话' }), '一句话')
+  assert.equal(pickViaimSummary({ report: '  ', overview: '' }), '', '全空白应返回空串')
+  assert.equal(pickViaimSummary({}), '')
 })
 
 test('台账：写入→读回，损坏文件不炸', () => {
@@ -163,7 +184,7 @@ test('dryRun：只列不下载，不落盘', async () => {
 
 test('端到端：下载→入库→索引字段→台账→二次跳过', { skip: hasAudio ? false : '没有 ffmpeg，跳过下载用例' }, async () => {
   const dir = mkdtempSync(join(root, 'e2e-'))
-  const { server, url } = await serveAudio(audioPath)
+  const { server, url } = await serveAudio()
   try {
     const cli = makeFakeCli(dir, { loggedIn: true, audioUrl: url })
     const store = createCallRecStore(join(dir, 'data'), join(dir, 'rec'))
@@ -202,6 +223,23 @@ test('端到端：下载→入库→索引字段→台账→二次跳过', { ski
     assert.equal(det.asrStatus, 'done')
     assert.equal(det.asrSource, 'viaim · 讯飞')
     assert.equal(call.asr, 'done', '索引状态要标成已转写，防止流水线重跑')
+
+    // 讯飞整理好的报告（st）必须直接成为纪要，summary 字段为空也不能落到本地模型
+    assert.equal(det.sumStatus, 'done', '有讯飞报告就该标记纪要已完成')
+    assert.equal(det.summarySource, 'viaim · 讯飞')
+    assert.ok((det.summary ?? '').includes('讯飞整理好的报告正文'), `纪要应取自 st 报告，实际: ${det.summary}`)
+    assert.equal(call.hasSummary, true, '索引要标已有纪要，阻断本地重复提炼')
+
+    // 多视图分别保存：报告 / 思维导图 / 实时摘要（带议题与时间）
+    const views = det.views
+    assert.ok(views, '应保存讯飞多视图')
+    assert.equal(det.viewsSource, 'viaim', '多视图要标明来自讯飞云端')
+    assert.ok((views.report ?? '').includes('报告正文'), '报告视图取自 st')
+    assert.ok((views.mind ?? '').includes('思维导图'), '思维导图视图取自 mind')
+    assert.equal((views.realtime ?? []).length, 2, '实时摘要应解析出 2 个议题')
+    assert.equal(views.realtime[0].title, '议题一')
+    assert.equal(views.realtime[0].startMs, 1000)
+    assert.equal(views.realtime[1].endMs, 120000)
 
     // 台账
     const st = loadViaimSyncState(store.dataDir)

@@ -1,9 +1,13 @@
 import React from 'react'
-import { AlertCircle, ArchiveRestore, ArrowLeft, BriefcaseBusiness, Check, Clock3, Cloud, Copy, Download, FileText, HardDrive, ListChecks, ListTodo, LoaderCircle, NotebookText, Pencil, Play, RotateCcw, Trash2 } from 'lucide-react'
+import ReactMarkdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
+import remarkBreaks from 'remark-breaks'
+import { AlertCircle, ArchiveRestore, ArrowLeft, BriefcaseBusiness, Check, Clock3, Cloud, CloudDownload, Copy, Download, FileText, HardDrive, ListChecks, ListTodo, LoaderCircle, NotebookText, Pencil, Play, RotateCcw, Trash2 } from 'lucide-react'
 import type { CallDetail, CallRecStatus, CallRecording } from '../store/types.ts'
 import { AudioPlayer } from './AudioPlayer.tsx'
 import { callrecApi } from './callrec-api.ts'
 import { SourceBadge } from './CallRecList.tsx'
+import { CallRecMindMap } from './CallRecMindMap.tsx'
 import { formatBytes, formatDuration, formatFullTime, recordingKindLabel, whoOf } from './callrec-utils.ts'
 
 export type DetailTab = 'summary' | 'transcript' | 'todos'
@@ -21,6 +25,8 @@ interface CallRecDetailProps {
   onTranscribe: (id: string) => void
   onCloudAsr: (id: string) => void
   onSummary: (id: string) => void
+  onViaimRefresh: (id: string) => void
+  onExtractTodos: (id: string) => void
   onToggleTodo: (id: string, index: number, done: boolean) => void
   onTodosToTask: (id: string) => void
   onCopy: (text: string, label: string) => void
@@ -44,10 +50,11 @@ function ProcessingState({ type, elapsed }: { type: 'transcript' | 'summary'; el
 export function CallRecDetail(props: CallRecDetailProps): React.ReactElement {
   const {
     recording: current, detail, detailLoading, status, activeTab, manageMode, busy,
-    onBack, onTabChange, onTranscribe, onCloudAsr, onSummary, onToggleTodo, onTodosToTask,
+    onBack, onTabChange, onTranscribe, onCloudAsr, onSummary, onViaimRefresh, onExtractTodos, onToggleTodo, onTodosToTask,
     onCopy, onEdit, onExport, onDelete, onRestore,
   } = props
   const [, setClockTick] = React.useState(0)
+  const [summaryView, setSummaryView] = React.useState<'report' | 'mind' | 'realtime'>('report')
   const fresh = current !== undefined && detail.id === current.id
   const asrRunning = current?.asr === 'running' || (fresh && detail.asrStatus === 'running')
   const sumRunning = fresh && detail.sumStatus === 'running'
@@ -77,6 +84,17 @@ export function CallRecDetail(props: CallRecDetailProps): React.ReactElement {
   const startedAt = fresh && detail.updatedAt !== undefined ? new Date(detail.updatedAt).getTime() : Number.NaN
   const elapsed = asrRunning && Number.isFinite(startedAt) ? `已用 ${formatDuration((Date.now() - startedAt) / 1000)}` : ''
   const pendingTodos = todos.filter((todo) => todo.done !== true).length
+  // 讯飞多视图：报告 / 思维导图 / 实时摘要，有几种就显示几种切换
+  // 多视图：讯飞云端生成或本地模型生成，结构一致，同一套切换渲染
+  const views = fresh ? (detail.views ?? detail.viaimViews) : undefined
+  const viewOptions: Array<{ key: 'report' | 'mind' | 'realtime'; label: string }> = []
+  if ((views?.report ?? '') !== '') viewOptions.push({ key: 'report', label: '报告' })
+  if ((views?.mind ?? '') !== '') viewOptions.push({ key: 'mind', label: '思维导图' })
+  if ((views?.realtime ?? []).length > 0) viewOptions.push({ key: 'realtime', label: '实时摘要' })
+  const activeView = viewOptions.find((v) => v.key === summaryView)?.key ?? viewOptions[0]?.key
+  const activeViewText = activeView === 'realtime'
+    ? (views?.realtime ?? []).map((t) => `${t.title === '' ? '' : t.title + '\n'}${t.content}`).join('\n\n')
+    : activeView === 'mind' ? (views?.mind ?? '') : activeView === 'report' ? (views?.report ?? '') : ''
   const tabs: Array<{ id: DetailTab; label: string; icon: React.ReactNode; count?: number }> = [
     { id: 'summary', label: '重点纪要', icon: <NotebookText size={16} /> },
     { id: 'transcript', label: '逐字稿', icon: <FileText size={16} /> },
@@ -170,12 +188,45 @@ export function CallRecDetail(props: CallRecDetailProps): React.ReactElement {
               <div className="cr-content-toolbar">
                 <div><h3>沟通要点</h3><p>{detail.summarySource !== undefined && detail.summarySource !== '' ? `由 ${detail.summarySource} 整理` : '结论、关键事实与后续安排'}</p></div>
                 <div className="cr-content-actions">
-                  {summary !== '' && <button type="button" className="cr-button is-quiet" onClick={() => onCopy(summary, '纪要')}><Copy size={15} />复制</button>}
+                  {(activeViewText !== '' || summary !== '') && <button type="button" className="cr-button is-quiet" onClick={() => onCopy(activeViewText !== '' ? activeViewText : summary, '纪要')}><Copy size={15} />复制</button>}
+                  {current.source === 'viaim' && (
+                    <button type="button" className="cr-button" disabled={busy === 'viaim-refresh'} onClick={() => onViaimRefresh(current.id)} title="采用讯飞云端已整理好的报告/思维导图/实时摘要">
+                      {busy === 'viaim-refresh' ? <LoaderCircle className="cr-spin" size={15} /> : <CloudDownload size={15} />}
+                      {busy === 'viaim-refresh' ? '拉取中' : detail.summarySource === 'viaim · 讯飞' ? '更新讯飞纪要' : '拉取讯飞纪要'}
+                    </button>
+                  )}
                   <button type="button" className="cr-button" disabled={sumRunning || transcript.trim() === ''} onClick={() => onSummary(current.id)}><RotateCcw size={15} />{summary === '' ? '生成纪要' : '重新提炼'}</button>
                 </div>
               </div>
-              {sumRunning && summary === '' ? <ProcessingState type="summary" elapsed="" /> : summary !== '' ? (
-                <article className="cr-document cr-summary-document">{summary}</article>
+              {viewOptions.length > 1 && (
+                <div className="cr-view-switch" role="group" aria-label="纪要视图">
+                  {viewOptions.map((v) => (
+                    <button key={v.key} type="button" className={activeView === v.key ? 'is-active' : ''} aria-pressed={activeView === v.key} onClick={() => setSummaryView(v.key)}>{v.label}</button>
+                  ))}
+                </div>
+              )}
+              {sumRunning && summary === '' && viewOptions.length === 0 ? <ProcessingState type="summary" elapsed="" /> : viewOptions.length > 0 ? (
+                activeView === 'realtime' ? (
+                  <div className="cr-realtime">
+                    {(views?.realtime ?? []).map((topic, i) => (
+                      <section className={`cr-rt cr-rt-${i % 3}`} key={i}>
+                        <span className="cr-rt-chip">{topic.title === '' ? `议题 ${i + 1}` : topic.title}</span>
+                        {topic.startMs !== undefined && (
+                          <span className="cr-rt-time">{formatDuration(topic.startMs / 1000)}{topic.endMs !== undefined ? ` – ${formatDuration(topic.endMs / 1000)}` : ''}</span>
+                        )}
+                        <div className="cr-rt-card">
+                          <div className="cr-markdown"><ReactMarkdown remarkPlugins={[remarkGfm, remarkBreaks]}>{topic.content}</ReactMarkdown></div>
+                        </div>
+                      </section>
+                    ))}
+                  </div>
+                ) : activeView === 'mind' ? (
+                  <CallRecMindMap markdown={views?.mind ?? ''} />
+                ) : (
+                  <article className="cr-document cr-summary-document cr-markdown"><ReactMarkdown remarkPlugins={[remarkGfm, remarkBreaks]}>{activeViewText}</ReactMarkdown></article>
+                )
+              ) : summary !== '' ? (
+                <article className="cr-document cr-summary-document cr-markdown"><ReactMarkdown remarkPlugins={[remarkGfm, remarkBreaks]}>{summary}</ReactMarkdown></article>
               ) : (
                 <div className="cr-content-empty"><NotebookText size={28} /><h3>{transcript.trim() === '' ? '还没有可提炼的内容' : '还没有重点纪要'}</h3><p>{transcript.trim() === '' ? '先完成逐字稿转写，再提炼沟通要点与待办。' : '从逐字稿中整理结论、关键事实和后续事项。'}</p>{transcript.trim() === '' ? <button type="button" className="cr-button" onClick={() => onTabChange('transcript')}>前往逐字稿</button> : <button type="button" className="cr-button is-primary" onClick={() => onSummary(current.id)}>生成重点纪要</button>}</div>
               )}
@@ -212,7 +263,26 @@ export function CallRecDetail(props: CallRecDetailProps): React.ReactElement {
                   ))}
                 </ul>
               ) : (
-                <div className="cr-content-empty"><ListTodo size={28} /><h3>没有待办事项</h3><p>{summary === '' ? '生成纪要后，需要跟进的事项会自动汇总到这里。' : '本次沟通没有识别出需要跟进的事项。'}</p>{summary === '' && <button type="button" className="cr-button" onClick={() => onTabChange('summary')}>前往生成纪要</button>}</div>
+                <div className="cr-content-empty">
+                  <ListTodo size={28} />
+                  <h3>没有待办事项</h3>
+                  <p>
+                    {summary === '' && transcript.trim() === ''
+                      ? '先完成转写与纪要，需要跟进的事项会自动汇总到这里。'
+                      : detail.todosSource === 'viaim'
+                        ? '讯飞这次没有给出待办。可以让我从纪要正文里再提取一遍。'
+                        : '可以从纪要正文里提取「我方需要做的事」。'}
+                  </p>
+                  {(summary !== '' || activeViewText !== '') && (
+                    <button type="button" className="cr-button is-primary" disabled={busy === 'todos'} onClick={() => onExtractTodos(current.id)}>
+                      {busy === 'todos' ? <LoaderCircle className="cr-spin" size={15} /> : <ListTodo size={15} />}
+                      {busy === 'todos' ? '正在提取' : '从纪要中提取待办'}
+                    </button>
+                  )}
+                  {summary === '' && activeViewText === '' && (
+                    <button type="button" className="cr-button" onClick={() => onTabChange('summary')}>前往生成纪要</button>
+                  )}
+                </div>
               )}
             </>
           )}

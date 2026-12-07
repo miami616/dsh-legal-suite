@@ -17,14 +17,27 @@ export function AudioPlayer({ src, duration, disabled = false }: AudioPlayerProp
   const [actualDuration, setActualDuration] = React.useState(duration || 0)
   const [rate, setRate] = React.useState('1')
   const [error, setError] = React.useState('')
+  /** 元数据迟迟不来时不再死转圈，改为可点播放并提示加载较慢 */
+  const [slow, setSlow] = React.useState(false)
 
   React.useEffect(() => {
     setPlaying(false)
     setCurrent(0)
     setActualDuration(duration || 0)
     setError('')
+    setSlow(false)
     setLoading(!disabled)
   }, [src, duration, disabled])
+
+  // 兜底：网络卷/大文件时 metadata 可能很久才到，不能一直转圈
+  React.useEffect(() => {
+    if (disabled) return
+    const timer = window.setTimeout(() => {
+      setLoading(false)
+      setSlow(true)
+    }, 12000)
+    return () => window.clearTimeout(timer)
+  }, [src, disabled])
 
   const syncDuration = (audio: HTMLAudioElement): void => {
     if (Number.isFinite(audio.duration) && audio.duration > 0) setActualDuration(audio.duration)
@@ -63,15 +76,19 @@ export function AudioPlayer({ src, duration, disabled = false }: AudioPlayerProp
         className="cr-audio"
         preload="metadata"
         src={disabled ? undefined : src}
-        onLoadedMetadata={(event) => { syncDuration(event.currentTarget); setLoading(false) }}
+        onLoadedMetadata={(event) => { syncDuration(event.currentTarget); setLoading(false); setSlow(false) }}
+        onLoadedData={() => { setLoading(false); setSlow(false) }}
+        onCanPlay={() => { setLoading(false); setSlow(false) }}
+        onCanPlayThrough={() => { setLoading(false); setSlow(false) }}
+        onPlaying={() => { setPlaying(true); setLoading(false); setSlow(false) }}
+        onSeeked={() => setLoading(false)}
         onDurationChange={(event) => syncDuration(event.currentTarget)}
         onTimeUpdate={(event) => setCurrent(event.currentTarget.currentTime)}
         onPlay={() => setPlaying(true)}
         onPause={() => setPlaying(false)}
         onEnded={() => setPlaying(false)}
         onWaiting={() => setLoading(true)}
-        onCanPlay={() => setLoading(false)}
-        onError={() => { if (!disabled) { setLoading(false); setError('音频加载失败，文件可能已移动或格式不受支持。') } }}
+        onError={() => { if (!disabled) { setLoading(false); setSlow(false); setError('音频加载失败，文件可能已移动或格式不受支持。') } }}
       />
 
       <div className="cr-player-controls">
@@ -126,6 +143,7 @@ export function AudioPlayer({ src, duration, disabled = false }: AudioPlayerProp
           aria-valuetext={`${formatDuration(current)} / ${formatDuration(actualDuration)}`}
         />
       </div>
+      {slow && error === '' && <div className="cr-player-hint" role="status">音频加载较慢（文件较大或在网络盘上），可直接点播放</div>}
       {error !== '' && <div className="cr-player-error" role="alert"><AlertCircle size={15} />{error}</div>}
     </div>
   )

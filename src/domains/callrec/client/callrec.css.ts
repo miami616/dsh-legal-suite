@@ -326,6 +326,7 @@ export const CALLREC_CSS = `
 [data-agentlex-callrec-root] .cr-seek::-moz-range-progress { height: 4px; border-radius: 4px; background: var(--cr-accent); }
 [data-agentlex-callrec-root] .cr-seek::-webkit-slider-thumb { appearance: none; width: 14px; height: 14px; margin-top: -5px; border: 3px solid var(--cr-surface); border-radius: 50%; background: var(--cr-accent); box-shadow: 0 1px 5px rgb(15 23 42 / .25); }
 [data-agentlex-callrec-root] .cr-seek::-moz-range-thumb { width: 10px; height: 10px; border: 3px solid var(--cr-surface); border-radius: 50%; background: var(--cr-accent); box-shadow: 0 1px 5px rgb(15 23 42 / .25); }
+[data-agentlex-callrec-root] .cr-player-hint { padding: 0 2px 6px; color: var(--cr-text-3); font-size: 11px; line-height: 1.5; }
 [data-agentlex-callrec-root] .cr-player-error { display: flex; align-items: flex-start; gap: 6px; padding: 2px 0 7px; color: var(--cr-danger); font-size: 11px; line-height: 1.5; }
 [data-agentlex-callrec-root] .cr-player-error svg { flex: none; margin-top: 1px; }
 [data-agentlex-callrec-root] .cr-pipeline-line { display: flex; align-items: center; gap: 7px; margin-top: 13px; color: var(--cr-accent); font-size: 11px; }
@@ -353,6 +354,74 @@ export const CALLREC_CSS = `
 [data-agentlex-callrec-root] .cr-document { padding: 19px 21px; border: 1px solid var(--cr-border); border-radius: 12px; background: var(--cr-surface-2); color: var(--cr-text); font-size: 14px; line-height: 1.95; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 2; }
 [data-agentlex-callrec-root] .cr-summary-document { background: var(--cr-surface); border-color: var(--cr-border); box-shadow: 0 1px 2px rgb(15 23 42 / .025); }
 [data-agentlex-callrec-root] .cr-transcript-document { font-size: 14px; line-height: 2; }
+/* 讯飞报告/本地纪要按 Markdown 渲染：标题、列表、加粗各归其位 */
+[data-agentlex-callrec-root] .cr-markdown { white-space: normal; }
+[data-agentlex-callrec-root] .cr-markdown > :first-child { margin-top: 0; }
+[data-agentlex-callrec-root] .cr-markdown > :last-child { margin-bottom: 0; }
+[data-agentlex-callrec-root] .cr-markdown h1,
+[data-agentlex-callrec-root] .cr-markdown h2,
+[data-agentlex-callrec-root] .cr-markdown h3,
+[data-agentlex-callrec-root] .cr-markdown h4 { margin: 1.1em 0 .5em; line-height: 1.4; font-weight: 650; color: var(--cr-text); }
+[data-agentlex-callrec-root] .cr-markdown h1 { font-size: 1.25em; }
+[data-agentlex-callrec-root] .cr-markdown h2 { font-size: 1.12em; padding-bottom: .3em; border-bottom: 1px solid var(--cr-border); }
+[data-agentlex-callrec-root] .cr-markdown h3 { font-size: 1.02em; }
+[data-agentlex-callrec-root] .cr-markdown h4 { font-size: .95em; color: var(--cr-text-2); }
+[data-agentlex-callrec-root] .cr-markdown p { margin: .5em 0; }
+[data-agentlex-callrec-root] .cr-markdown ul,
+[data-agentlex-callrec-root] .cr-markdown ol { margin: .5em 0; padding-left: 1.5em; }
+[data-agentlex-callrec-root] .cr-markdown li { margin: .3em 0; }
+[data-agentlex-callrec-root] .cr-markdown li > ul,
+[data-agentlex-callrec-root] .cr-markdown li > ol { margin: .2em 0; }
+[data-agentlex-callrec-root] .cr-markdown strong { font-weight: 650; color: var(--cr-text); }
+[data-agentlex-callrec-root] .cr-markdown hr { margin: 1em 0; border: 0; border-top: 1px solid var(--cr-border); }
+[data-agentlex-callrec-root] .cr-markdown blockquote { margin: .6em 0; padding: .2em 0 .2em 1em; border-left: 3px solid var(--cr-border-strong); color: var(--cr-text-2); }
+[data-agentlex-callrec-root] .cr-markdown code { padding: .1em .4em; border-radius: 5px; background: var(--cr-surface-2); font-size: .9em; }
+[data-agentlex-callrec-root] .cr-markdown table { border-collapse: collapse; margin: .6em 0; width: 100%; }
+[data-agentlex-callrec-root] .cr-markdown th,
+[data-agentlex-callrec-root] .cr-markdown td { border: 1px solid var(--cr-border); padding: 6px 10px; text-align: left; }
+/* 讯飞多视图切换：报告 / 思维导图 / 实时摘要 */
+[data-agentlex-callrec-root] .cr-view-switch { display: inline-flex; gap: 3px; margin: 0 0 14px; padding: 3px; border: 1px solid var(--cr-border); border-radius: 10px; background: var(--cr-surface-2); }
+[data-agentlex-callrec-root] .cr-view-switch button { min-height: 30px; padding: 0 14px; border: 0; border-radius: 7px; background: transparent; color: var(--cr-text-2); font-size: 12px; transition: background .18s ease, color .18s ease; }
+[data-agentlex-callrec-root] .cr-view-switch button.is-active { background: var(--cr-surface); color: var(--cr-accent); font-weight: 600; box-shadow: 0 1px 3px rgb(15 23 42 / .08); }
+/* 实时摘要：参考讯飞 App——彩色议题标签 + 时间段 + 连接线 + 同色浅底卡片 */
+[data-agentlex-callrec-root] .cr-realtime { display: flex; flex-direction: column; gap: 22px; }
+[data-agentlex-callrec-root] .cr-rt { --rt: #6366f1; display: flex; flex-direction: column; align-items: flex-start; }
+[data-agentlex-callrec-root] .cr-rt-0 { --rt: #6366f1; }
+[data-agentlex-callrec-root] .cr-rt-1 { --rt: #d97706; }
+[data-agentlex-callrec-root] .cr-rt-2 { --rt: #16a34a; }
+[data-agentlex-callrec-root] .cr-rt-chip { display: inline-block; padding: 6px 12px; border-radius: 8px; background: color-mix(in srgb, var(--rt) 12%, var(--cr-surface)); color: var(--rt); font-size: 13px; font-weight: 650; }
+[data-agentlex-callrec-root] .cr-rt-time { margin: 8px 0 0 2px; color: var(--cr-text-3); font-size: 12px; font-variant-numeric: tabular-nums; }
+/* 连接线：从时间段下方弯入卡片左上 */
+[data-agentlex-callrec-root] .cr-rt-card { position: relative; margin: 6px 0 0 14px; width: calc(100% - 14px); padding: 16px 18px; border-radius: 12px; background: color-mix(in srgb, var(--rt) 5%, var(--cr-surface)); }
+[data-agentlex-callrec-root] .cr-rt-card::before { content: ''; position: absolute; left: -14px; top: -14px; width: 14px; height: 26px; border-left: 1.5px solid color-mix(in srgb, var(--rt) 45%, transparent); border-bottom: 1.5px solid color-mix(in srgb, var(--rt) 45%, transparent); border-bottom-left-radius: 12px; }
+[data-agentlex-callrec-root] .cr-rt-card .cr-markdown { font-size: 13.5px; line-height: 1.85; color: var(--cr-text); }
+[data-agentlex-callrec-root] .cr-rt-card .cr-markdown h5 { margin: .9em 0 .4em; font-size: 14px; font-weight: 680; color: var(--cr-text); }
+[data-agentlex-callrec-root] .cr-rt-card .cr-markdown h5:first-child { margin-top: 0; }
+[data-agentlex-callrec-root] .cr-rt-card .cr-markdown ul { padding-left: 1.3em; }
+[data-agentlex-callrec-root] .cr-rt-card .cr-markdown li { margin: .35em 0; }
+
+/* 图形化思维导图 */
+[data-agentlex-callrec-root] .cr-mind { border: 1px solid var(--cr-border); border-radius: 12px; background: var(--cr-surface-2); overflow: hidden; }
+[data-agentlex-callrec-root] .cr-mind-bar { display: flex; align-items: center; gap: 2px; padding: 8px 10px; border-bottom: 1px solid var(--cr-border); background: var(--cr-surface); }
+[data-agentlex-callrec-root] .cr-mind-bar .cr-icon-button { width: 30px; height: 30px; }
+[data-agentlex-callrec-root] .cr-mind-sep { width: 1px; height: 16px; margin: 0 6px; background: var(--cr-border); }
+[data-agentlex-callrec-root] .cr-mind-pct { min-width: 44px; text-align: center; color: var(--cr-text-2); font-size: 12px; font-variant-numeric: tabular-nums; }
+[data-agentlex-callrec-root] .cr-mind-viewport { overflow: auto; max-height: 480px; padding: 12px; }
+[data-agentlex-callrec-root] .cr-mind-canvas { position: relative; }
+[data-agentlex-callrec-root] .cr-mind-node text { user-select: none; }
+[data-agentlex-callrec-root] .cr-mind-node:hover text { fill: var(--cr-accent); }
+[data-agentlex-callrec-root] .cr-mind-detail { margin: 0 12px 12px; padding: 12px 14px; border: 1px solid var(--cr-border); border-radius: 10px; background: var(--cr-surface); }
+[data-agentlex-callrec-root] .cr-mind-detail > header { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 6px; }
+[data-agentlex-callrec-root] .cr-mind-detail strong { font-size: 13px; }
+[data-agentlex-callrec-root] .cr-mind-detail ul { margin: 0; padding-left: 1.3em; color: var(--cr-text-2); font-size: 12.5px; line-height: 1.7; }
+[data-agentlex-callrec-root] .cr-mind-detail.is-empty { color: var(--cr-text-3); font-size: 12px; }
+[data-agentlex-callrec-root] .cr-mind-hint { margin: 0; padding: 0 12px 10px; color: var(--cr-text-3); font-size: 11px; }
+[data-agentlex-callrec-root] .cr-mind-empty { padding: 30px; text-align: center; color: var(--cr-text-3); font-size: 13px; }
+@media (max-width: 760px) {
+  [data-agentlex-callrec-root] .cr-view-switch { display: flex; }
+  [data-agentlex-callrec-root] .cr-view-switch button { flex: 1; min-height: 40px; }
+  [data-agentlex-callrec-root] .cr-mind-viewport { max-height: 360px; }
+}
 [data-agentlex-callrec-root] .cr-content-empty { display: flex; flex-direction: column; align-items: center; justify-content: center; min-height: 250px; padding: 30px 20px; text-align: center; color: var(--cr-text-3); }
 [data-agentlex-callrec-root] .cr-content-empty > svg { margin-bottom: 13px; stroke-width: 1.4; }
 [data-agentlex-callrec-root] .cr-content-empty h3 { margin: 0 0 7px; color: var(--cr-text); font-size: 15px; }

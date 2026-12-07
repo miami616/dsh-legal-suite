@@ -17,7 +17,7 @@ export function AudioPlayer({ src, duration, disabled = false }: AudioPlayerProp
   const [actualDuration, setActualDuration] = React.useState(duration || 0)
   const [rate, setRate] = React.useState('1')
   const [error, setError] = React.useState('')
-  /** 元数据迟迟不来时不再死转圈，改为可点播放并提示加载较慢 */
+  /** 元数据迟迟不来时给出提示；按钮始终可用，不等它 */
   const [slow, setSlow] = React.useState(false)
 
   React.useEffect(() => {
@@ -66,7 +66,8 @@ export function AudioPlayer({ src, duration, disabled = false }: AudioPlayerProp
     setCurrent(audio.currentTime)
   }
 
-  const progress = actualDuration > 0 ? Math.min(100, Math.max(0, current / actualDuration * 100)) : 0
+  const shownDuration = actualDuration > 0 ? actualDuration : (duration || 0)
+  const progress = shownDuration > 0 ? Math.min(100, Math.max(0, current / shownDuration * 100)) : 0
   const rangeStyle = { '--cr-progress': `${progress}%` } as React.CSSProperties
 
   return (
@@ -92,17 +93,18 @@ export function AudioPlayer({ src, duration, disabled = false }: AudioPlayerProp
       />
 
       <div className="cr-player-controls">
-        <button type="button" className="cr-icon-button cr-skip" onClick={() => seekBy(-15)} disabled={disabled || loading} aria-label="后退 15 秒">
+        <button type="button" className="cr-icon-button cr-skip" onClick={() => seekBy(-15)} disabled={disabled} aria-label="后退 15 秒">
           <RotateCcw size={18} /><span>15</span>
         </button>
-        <button type="button" className="cr-play-button" onClick={() => void toggle()} disabled={disabled} aria-label={playing ? '暂停录音' : '播放录音'}>
-          {loading && !playing ? <LoaderCircle className="cr-spin" size={21} /> : playing ? <Pause size={21} fill="currentColor" /> : <Play size={21} fill="currentColor" />}
+        <button type="button" className="cr-play-button" onClick={() => void toggle()} disabled={disabled} aria-label={playing ? '暂停录音' : '播放录音'} aria-busy={loading || undefined}>
+          {playing ? <Pause size={21} fill="currentColor" /> : <Play size={21} fill="currentColor" />}
         </button>
-        <button type="button" className="cr-icon-button cr-skip" onClick={() => seekBy(15)} disabled={disabled || loading} aria-label="前进 15 秒">
+        <button type="button" className="cr-icon-button cr-skip" onClick={() => seekBy(15)} disabled={disabled} aria-label="前进 15 秒">
           <RotateCw size={18} /><span>15</span>
         </button>
-        <div className="cr-player-times" aria-label={`已播放 ${formatDuration(current)}，共 ${formatDuration(actualDuration)}`}>
-          <strong>{formatDuration(current)}</strong><span>/</span><span>{formatDuration(actualDuration)}</span>
+        {loading && <LoaderCircle className="cr-spin cr-buffering" size={14} aria-label="缓冲中" />}
+        <div className="cr-player-times" aria-label={`已播放 ${formatDuration(current)}，共 ${formatDuration(shownDuration)}`}>
+          <strong>{formatDuration(current)}</strong><span>/</span><span>{formatDuration(shownDuration)}</span>
         </div>
         <label className="cr-rate">
           <span className="cr-sr-only">播放速度</span>
@@ -130,20 +132,20 @@ export function AudioPlayer({ src, duration, disabled = false }: AudioPlayerProp
           style={rangeStyle}
           type="range"
           min={0}
-          max={Math.max(0, actualDuration)}
+          max={Math.max(0, shownDuration)}
           step={0.1}
-          value={Math.min(current, Math.max(0, actualDuration))}
-          disabled={disabled || actualDuration <= 0}
+          value={Math.min(current, Math.max(0, shownDuration))}
+          disabled={disabled || shownDuration <= 0}
           onChange={(event) => {
             const next = Number(event.target.value)
             if (audioRef.current !== null) audioRef.current.currentTime = next
             setCurrent(next)
           }}
           aria-label="播放进度"
-          aria-valuetext={`${formatDuration(current)} / ${formatDuration(actualDuration)}`}
+          aria-valuetext={`${formatDuration(current)} / ${formatDuration(shownDuration)}`}
         />
       </div>
-      {slow && error === '' && <div className="cr-player-hint" role="status">音频加载较慢（文件较大或在网络盘上），可直接点播放</div>}
+      {slow && error === '' && <div className="cr-player-hint" role="status">音频元数据还没到，可直接点播放（边下边播）</div>}
       {error !== '' && <div className="cr-player-error" role="alert"><AlertCircle size={15} />{error}</div>}
     </div>
   )

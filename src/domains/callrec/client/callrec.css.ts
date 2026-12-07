@@ -49,9 +49,13 @@ export const CALLREC_CSS = `
 }
 
 [data-agentlex-callrec-view] {
-  position: absolute;
-  inset: 0;
-  z-index: 60;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
   overflow: hidden;
   background: var(--cr-canvas);
 }
@@ -326,6 +330,8 @@ export const CALLREC_CSS = `
 [data-agentlex-callrec-root] .cr-seek::-moz-range-progress { height: 4px; border-radius: 4px; background: var(--cr-accent); }
 [data-agentlex-callrec-root] .cr-seek::-webkit-slider-thumb { appearance: none; width: 14px; height: 14px; margin-top: -5px; border: 3px solid var(--cr-surface); border-radius: 50%; background: var(--cr-accent); box-shadow: 0 1px 5px rgb(15 23 42 / .25); }
 [data-agentlex-callrec-root] .cr-seek::-moz-range-thumb { width: 10px; height: 10px; border: 3px solid var(--cr-surface); border-radius: 50%; background: var(--cr-accent); box-shadow: 0 1px 5px rgb(15 23 42 / .25); }
+[data-agentlex-callrec-root] .cr-buffering { margin-left: auto; color: var(--cr-text-3); }
+[data-agentlex-callrec-root] .cr-buffering + .cr-player-times { margin-left: 6px; }
 [data-agentlex-callrec-root] .cr-player-hint { padding: 0 2px 6px; color: var(--cr-text-3); font-size: 11px; line-height: 1.5; }
 [data-agentlex-callrec-root] .cr-player-error { display: flex; align-items: flex-start; gap: 6px; padding: 2px 0 7px; color: var(--cr-danger); font-size: 11px; line-height: 1.5; }
 [data-agentlex-callrec-root] .cr-player-error svg { flex: none; margin-top: 1px; }
@@ -517,12 +523,7 @@ export const CALLREC_CSS = `
 @keyframes cr-toast-in { from { opacity: 0; transform: translateY(8px); } }
 
 /* 边栏入口保持与套件其它一级入口一致。 */
-[data-agentlex-callrec-entry] { display: grid; grid-template-columns: 18px minmax(0, 1fr); align-items: center; column-gap: 6px; width: calc(100% - 12px); min-height: 30px; margin: 1px 6px 2px; padding: 0 6px; border: 0; border-radius: 8px; background: transparent; color: var(--dsw-alias-label-secondary, #5f6068); font: inherit; font-size: 12.5px; text-align: left; cursor: pointer; transition: background .15s ease, color .15s ease; }
-[data-agentlex-callrec-entry]:hover { background: var(--dsw-alias-interactive-bg-hover, #f2f2f5); color: var(--dsw-alias-label-primary, #1b1b1f); }
-[data-agentlex-callrec-entry] .cr-entry-icon { display: inline-flex; align-items: center; justify-content: center; }
-[data-agentlex-callrec-entry] .cr-entry-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-html[data-agentlex-callrec-active] [data-agentlex-callrec-entry] { background: var(--dsw-specific-sidebar-nav-item-active-bg, color-mix(in srgb, var(--accent, #3b6ef6) 12%, transparent)); color: var(--dsw-specific-sidebar-nav-item-active-accent, var(--accent, #3b6ef6)); }
-
+html[data-agentlex-callrec-active] 
 @media (max-width: 1050px) {
   [data-agentlex-callrec-root] .cr-cols { grid-template-columns: 322px minmax(0, 1fr); gap: 12px; padding-left: 18px; padding-right: 18px; }
   [data-agentlex-callrec-root] .cr-commandbar,

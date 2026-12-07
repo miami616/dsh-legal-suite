@@ -1,33 +1,28 @@
 /**
  * dsh-legal-suite/callrec — browser half。
  *
- * 界面形态：**独立一级入口「我的录音」**，边栏排在「技能与工具」正下方，
- * 面板覆盖会话中间列。原先它是「技能与工具 → 小工具」里的一个 tab，
- * 录音属于高频日常操作，埋在技术工具里既找不到、手机上也不好用，故拆出。
+ * 界面形态：**宿主原生面板**。
+ *   · `main`（keyed）注册 key=`callrec` → 中央列渲染录音页，与宿主其它面板平等切换；
+ *   · `sidebar.panellist` 注册 id=`callrec`, order=80 → 侧栏面板列表里的「我的录音」，
+ *     排在 MediaHub（order 87）之前。
+ *
+ * 旧实现是把一个绝对定位的覆盖层塞进会话列，还要靠 DOM 注入侧栏行。那样有两个硬伤：
+ * 覆盖层会盖住整个中央列，点侧栏其它面板时面板不会关，表现为「卡在录音页出不去」；
+ * 行位置也只能靠选择器猜。改成原生面板后两个问题都由宿主处理。
  */
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
-import { createRoot, type Root } from 'react-dom/client'
+import { CallRecPage } from './CallRecPage.tsx'
 import { CALLREC_CSS } from './callrec.css.ts'
-import { CallRecView } from './CallRecView.tsx'
-import { mountCallRecSidebarEntry } from './sidebar-entry.ts'
 
 export const name = 'dsh-legal-suite/callrec'
 
 const STYLE_ATTR = 'data-agentlex-callrec-css'
-const CONVERSATION_COLUMN_SELECTOR = '[data-pane="conversation"], [class*="centerCol"]'
-const ACTIVE_ATTR = 'data-agentlex-callrec-active'
-const OTHER_ACTIVE_ATTRS = [
-  'data-agentlex-skills-active',
-  'data-dsh-litigation-active',
-  'data-dsh-nonlitigation-active',
-  'data-dsh-task-active',
-  'data-dsh-taskboard-active',
-  'data-dsh-ssh-active',
-]
-const ACTIVATE_EVENT = 'dsh-panel-activate'
-const PANEL_NAME = 'callrec'
+/** 与 `main` 的 key、`sidebar.panellist` 的 id 保持一致。 */
+const PANEL_KEY = 'callrec'
+/** 面板在侧栏列表中的位置：小于 MediaHub 的 87，排它上面。 */
+const PANEL_ORDER = 80
 
-/** 注入我的录音样式（幂等；卸载时移除）。 */
+/** 注入录音页样式（幂等；卸载时移除）。 */
 export function injectCallRecCss(): () => void {
   if (typeof document === 'undefined') return () => {}
   if (document.querySelector(`style[${STYLE_ATTR}]`) === null) {
@@ -39,107 +34,80 @@ export function injectCallRecCss(): () => void {
   return () => { document.querySelector(`style[${STYLE_ATTR}]`)?.remove() }
 }
 
-/** 面板开合状态（极简订阅器，和套件里其它面板一致）。 */
-class PanelState {
-  private open = false
-  private listeners = new Set<() => void>()
-  isOpen(): boolean { return this.open }
-  setOpen(next: boolean): void {
-    if (this.open === next) return
-    this.open = next
-    for (const listener of this.listeners) listener()
-  }
-  subscribe(listener: () => void): () => void {
-    this.listeners.add(listener)
-    return () => this.listeners.delete(listener)
-  }
+/** 用到的槽服务面（真实类型在宿主渲染层，这里只描述形状）。 */
+interface SlotService {
+  inject?(key: string, callback: () => () => void): (() => void) | undefined
+  register(spec: Record<string, unknown>, component: unknown): () => void
+}
+
+/** 布局服务：切回对话用 `selectPanel(null)`。 */
+interface LayoutService {
+  selectPanel(panelId: string | null): void
+}
+
+/** 侧栏面板图标（16px 线性，与 MediaHub 等条目同一视觉语言）。 */
+function RecordIcon({ size = 16 }: { size?: number }): React.ReactElement {
+  return (
+    <svg width={size} height={size} viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth={1.4} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M2.5 8h1.2" />
+      <path d="M5.4 5v6" />
+      <path d="M8 3.2v9.6" />
+      <path d="M10.6 5.4v5.2" />
+      <path d="M13.5 8h-1.2" />
+    </svg>
+  )
 }
 
 export function apply(ctx: ClientContext): void {
   const disposeCss = injectCallRecCss()
   ctx.effect(() => () => disposeCss(), 'dsh-legal-suite/callrec: styles')
 
-  if (typeof document === 'undefined') return
+  const slots = (ctx as unknown as { slots?: SlotService }).slots
+  if (slots === undefined) {
+    console.warn('[agentlex-callrec] 宿主没有 slots 服务，录音面板未注册')
+    return
+  }
+  const layout = (ctx as unknown as { layout?: LayoutService }).layout
 
-  const state = new PanelState()
-  const disposers: Array<() => void> = []
-  let root: Root | undefined
-  let container: HTMLDivElement | undefined
-  let activeApplied = false
-
-  const teardownPanel = (): void => {
-    root?.unmount()
-    root = undefined
-    container?.remove()
-    container = undefined
+  /** 关掉面板回到对话；布局服务不可用时静默降级。 */
+  const closePanel = (): void => {
+    try { layout?.selectPanel(null) } catch { /* 宿主未提供 layout 时只能靠侧栏切换 */ }
   }
 
-  const ensurePanel = (): void => {
-    if (!state.isOpen()) return
-    if (container !== undefined && container.isConnected) return
-    const column = document.querySelector<HTMLElement>(CONVERSATION_COLUMN_SELECTOR)
-    if (column === null) return
-    container = document.createElement('div')
-    container.dataset.agentlexCallrecView = ''
-    container.dataset.dshPlugin = 'callrec'
-    container.className = 'cr-view-host'
-    column.appendChild(container)
-    root = createRoot(container)
-    root.render(<CallRecView onClose={() => state.setOpen(false)} />)
-  }
+  /** 中央面板内容。组件只创建一次，避免每次注入都换类型导致重挂。 */
+  const CallRecPanel = (): React.ReactElement => (
+    <div className="cr-view" data-agentlex-callrec-view="">
+      <CallRecPage onClose={closePanel} />
+    </div>
+  )
 
-  const applyActive = (): void => {
-    if (state.isOpen()) {
-      for (const attr of OTHER_ACTIVE_ATTRS) document.documentElement.removeAttribute(attr)
-      document.documentElement.setAttribute(ACTIVE_ATTR, '')
-      document.dispatchEvent(new CustomEvent(ACTIVATE_EVENT, { detail: PANEL_NAME }))
-      ensurePanel()
-      activeApplied = true
-    } else {
-      document.documentElement.removeAttribute(ACTIVE_ATTR)
-      teardownPanel()
-      activeApplied = false
+  // 老版宿主没有 slots.inject 时直接注册（此时声明已就绪）
+  const registerPanel = (): (() => void) => slots.register({ name: 'main', key: PANEL_KEY }, CallRecPanel)
+  const registerEntry = (): (() => void) => slots.register(
+    { name: 'sidebar.panellist', id: PANEL_KEY, order: PANEL_ORDER, label: () => '我的录音' },
+    RecordIcon,
+  )
+
+  const mount = (slot: string, register: () => () => void, label: string): void => {
+    try {
+      if (typeof slots.inject === 'function') {
+        const injected = slots.inject(slot, register)
+        if (injected !== undefined) {
+          ctx.effect(() => () => injected(), `dsh-legal-suite/callrec: ${label}`)
+          return
+        }
+      }
+    } catch (error) {
+      console.warn(`[agentlex-callrec] ${slot} inject 失败：`, error)
+    }
+    try {
+      const dispose = register()
+      ctx.effect(() => () => dispose(), `dsh-legal-suite/callrec: ${label}`)
+    } catch (error) {
+      console.warn(`[agentlex-callrec] ${slot} 注册失败：`, error)
     }
   }
 
-  state.subscribe(applyActive)
-
-  // 其它面板被激活时自动收起；反之亦然（避免两层覆盖打架）。
-  const onOtherActivate = (event: Event): void => {
-    const other = (event as CustomEvent).detail as string
-    if (other !== PANEL_NAME && state.isOpen()) state.setOpen(false)
-  }
-  document.addEventListener(ACTIVATE_EVENT, onOtherActivate)
-  disposers.push(() => document.removeEventListener(ACTIVATE_EVENT, onOtherActivate))
-
-  // 点侧栏的其它行时收起面板（和技能与工具一致的手感）。
-  const onClickSidebarRow = (event: MouseEvent): void => {
-    if (!state.isOpen()) return
-    const target = event.target as HTMLElement | null
-    if (target === null) return
-    const ROW = '[class*="sessionRow"], [class*="projectRow"], [class*="searchResultRow"], [class*="searchResultWorkspace"], [class*="newSession"]'
-    if (target.closest(ROW) !== null) state.setOpen(false)
-  }
-  document.addEventListener('click', onClickSidebarRow, true)
-  disposers.push(() => document.removeEventListener('click', onClickSidebarRow, true))
-
-  // 中间列被 React 重建后补挂面板。
-  const waitObserver = new MutationObserver(() => { if (state.isOpen()) ensurePanel() })
-  waitObserver.observe(document.body, { childList: true, subtree: true })
-  disposers.push(() => waitObserver.disconnect())
-
-  try {
-    disposers.push(mountCallRecSidebarEntry({
-      onToggle: () => state.setOpen(!state.isOpen()),
-      active: { subscribe: (l) => state.subscribe(l), isOpen: () => state.isOpen() },
-    }))
-  } catch (error) {
-    console.warn('[agentlex-callrec] sidebar entry failed:', error)
-  }
-
-  ctx.effect(() => () => {
-    for (const d of disposers) { try { d() } catch { /* noop */ } }
-    if (activeApplied) document.documentElement.removeAttribute(ACTIVE_ATTR)
-    teardownPanel()
-  }, 'dsh-legal-suite/callrec: panel')
+  mount('main', registerPanel, 'panel')
+  mount('sidebar.panellist', registerEntry, 'entry')
 }

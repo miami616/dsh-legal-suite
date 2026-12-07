@@ -1,9 +1,20 @@
 # Changelog
 
-## 0.3.22 — 侧栏折叠组落到插件上方；撤掉自绘「新建任务」；播放器缓冲态收敛
+## 0.3.21 — 未发布：修复套件整体消失 + 侧栏折叠组 + 播放器缓冲
 
-> 0.3.21 的崩溃修复一并包含在本版。
+> 0.3.21 一直没发出去，本轮改动全部并入这一版，不另起版本号。
 
+- **事故**：0.3.19 把录音页改成原生面板时，在客户端读了 `ctx.layout`，但聚合入口的
+  `inject` 里没声明 `layout`。cordis 对未声明服务的取值会抛错，异常从 callrec 的
+  apply 冒到聚合层的 apply，**整个套件的客户端挂载中断**——诉讼 / 非诉 / 任务 /
+  技能工具 / 我的录音的侧栏条目全部消失（宿主侧其实正常挂载，所以插件列表里仍显示
+  active，看起来才奇怪）。
+- **修复**：
+  · 聚合客户端 `inject` 增加 `layout`，`dsh.client.inject` 增加
+    `@deepseek-ai/dsh-client-ui-layout`，声明与顺序都对上；
+  · callrec 一律用安全的 `ctx.get(...)` + try/catch 读服务，读不到就降级而不是抛错；
+  · **各域挂载加隔离**：单个域抛错只 `console.error` 打出来，不再连坐其它域。
+    这个隔离是防复发的关键——之前是一行 `applyA(ctx); applyB(ctx)` 直排。
 - **修：侧栏折叠组错位**。宿主侧栏滚动区是 `grid-template-columns: 4px 264px 6px`
   （指示条 / 内容 / 滚动条位），注入的组头和子项没指定列，被自动排进 4px 那一列：
   表现为「网格图标压在插件行上、子项容器 0 宽」，整组入口看不见。改为把组作为
@@ -17,21 +28,6 @@
   「正在播放且等数据」时出现（`loading && playing`），播放/快进按钮始终可点，
   实际时长未就绪前用列表时长兜底。Playwright 实测：打开即 `aria-busy` 为空、
   无缓冲指示、时长显示 30:04；点播放后 `paused=false`、`currentTime` 正常推进。
-- 回归 `check:callrec` 31 项、`check:viaim-sync` 8 项全绿。
-
-## 0.3.21 — 修复：升级后整个套件界面消失（callrec 客户端挂载抛错）
-
-- **事故**：0.3.19 把录音页改成原生面板时，在客户端读了 `ctx.layout`，但聚合入口的
-  `inject` 里没声明 `layout`。cordis 对未声明服务的取值会抛错，异常从 callrec 的
-  apply 冒到聚合层的 apply，**整个套件的客户端挂载中断**——诉讼 / 非诉 / 任务 /
-  技能工具 / 我的录音的侧栏条目全部消失（宿主侧其实正常挂载，所以插件列表里仍显示
-  active，看起来才奇怪）。
-- **修复**：
-  · 聚合客户端 `inject` 增加 `layout`，`dsh.client.inject` 增加
-    `@deepseek-ai/dsh-client-ui-layout`，声明与顺序都对上；
-  · callrec 一律用安全的 `ctx.get(...)` + try/catch 读服务，读不到就降级而不是抛错；
-  · **各域挂载加隔离**：单个域抛错只 `console.error` 打出来，不再连坐其它域。
-    这个隔离是防复发的关键——之前是一行 `applyA(ctx); applyB(ctx)` 直排。
 - 回归 `check:callrec` 31 项、`check:viaim-sync` 8 项全绿。
 
 ## 0.3.20 — 报告小节改为话题驱动，不再套固定模板

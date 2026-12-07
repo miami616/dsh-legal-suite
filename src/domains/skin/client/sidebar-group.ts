@@ -1,31 +1,32 @@
 /**
- * AgentLex 侧栏组注入：自绘新会话药丸按钮 + AgentLex 扩展折叠菜单。
+ * AgentLex 侧栏折叠组：DOM 注入一个可折叠的入口分组。
  *
- * 借鉴 dsh-codex-ui 的「扩展」折叠菜单结构（菜单按钮 + caret + 子项区）：
- *  - 新任务按钮为无背景文字菜单行（与 codex-ui 的「新任务」一致），
- *    与「AgentLex」菜单项并列；原生 newSession 按钮保留原样但被 CSS
- *    隐藏，点击时转发给原生按钮；
- *  - 「AgentLex」菜单项（带 caret）展开后收纳诉讼/非诉/任务三个入口行
- *    （由各模块插件注入），折叠状态持久化到 localStorage。
+ * 位置：作为宿主面板列表（`nav[class*=panelList]`：插件 / 插件市场 / MediaHub…）
+ * 的第一行，因此天然排在「插件」之上；原生「新会话」按钮保持原样，不再隐藏或替换。
  *
- * 全部为 DOM 注入（不碰 sidebar 插槽），随皮肤开关卸载；入口行被移入
- * 子项区后仍在原生侧栏 root 内，各插件自愈逻辑不会重复插入。
+ * 组内收纳各域自己注入的入口行（诉讼 / 非诉 / 任务 / 技能与工具 / 我的录音 /
+ * 模拟法庭），顺序由 ENTRY_SELECTORS 决定，折叠状态持久化到 localStorage。
+ *
+ * 全部为 DOM 注入（不碰 sidebar 插槽），随皮肤开关卸载；入口行被移入子项区后
+ * 仍在原生侧栏 root 内，各插件自愈逻辑不会重复插入。
  */
 
 export const AGENTLEX_GROUP_ATTR = 'data-agentlex-group'
 export const AGENTLEX_GROUP_ITEMS_ATTR = 'data-agentlex-group-items'
-export const AGENTLEX_NEW_SESSION_ATTR = 'data-agentlex-new-session'
+export const AGENTLEX_GROUP_WRAP_ATTR = 'data-agentlex-nav-wrap'
 
-/** 组内入口行顺序（诉讼 / 非诉 / 任务；技能与工具为组外兄弟行，不收纳）。 */
+/** 组内入口行顺序：诉讼 → 非诉 → 任务 → 技能与工具 → 我的录音 → 模拟法庭。 */
 const ENTRY_SELECTORS = [
   '[data-dsh-litigation-entry]',
   '[data-dsh-nonlitigation-entry]',
   '[data-dsh-task-entry]',
+  '[data-agentlex-skills-entry]',
+  '[data-agentlex-callrec-entry]',
+  '[data-dsh-moot-entry]',
 ] as const
 
 const STORAGE_KEY = 'agentlex-skin:group-open'
 
-const CHAT_ICON = '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.8 3h10.4a1 1 0 0 1 1 1v6.2a1 1 0 0 1-1 1H7.4L4 13.8v-2.6H2.8a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1Z"/></svg>'
 const GRID_ICON = '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.3" aria-hidden="true"><rect x="2.5" y="2.5" width="4.6" height="4.6" rx="1.1"/><rect x="8.9" y="2.5" width="4.6" height="4.6" rx="1.1"/><rect x="2.5" y="8.9" width="4.6" height="4.6" rx="1.1"/><rect x="8.9" y="8.9" width="4.6" height="4.6" rx="1.1"/></svg>'
 const CARET_ICON = '<svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 4 4 4-4 4"/></svg>'
 
@@ -46,16 +47,6 @@ export function mountAgentLexSidebarGroup(): () => void {
   if (typeof document === 'undefined') return () => {}
   if (document.querySelector(`[${AGENTLEX_GROUP_ATTR}]`) !== null) return () => {}
 
-  // ── 新会话药丸按钮（点击转发给原生按钮，保留原生行为） ──
-  const newSession = document.createElement('button')
-  newSession.type = 'button'
-  newSession.setAttribute(AGENTLEX_NEW_SESSION_ATTR, '')
-  newSession.setAttribute('aria-label', '新建任务')
-  newSession.innerHTML = CHAT_ICON + '<span>新建任务</span>'
-  newSession.addEventListener('click', () => {
-    document.querySelector<HTMLButtonElement>('[class*="newSession"]')?.click()
-  })
-
   // ── AgentLex 折叠菜单：按钮 + caret + 子项容器 ──
   const open = (() => {
     try { return localStorage.getItem(STORAGE_KEY) !== '0' } catch { return true }
@@ -71,6 +62,12 @@ export function mountAgentLexSidebarGroup(): () => void {
   caret.innerHTML = CARET_ICON
   caret.setAttribute('aria-hidden', 'true')
   group.appendChild(caret)
+
+  // 宿主 [class*=scrollArea] 是 grid-template-columns: 4px 264px 6px（指示条/内容/滚动条位）。
+  // 直接插 <button> 会被自动排进 4px 那一列，表现为「组头只剩一个图标压在插件行上、
+  // 子项容器 0 宽」。所以统一包一层，占满整行。
+  const wrap = document.createElement('div')
+  wrap.setAttribute(AGENTLEX_GROUP_WRAP_ATTR, '')
 
   const inner = document.createElement('div')
   inner.className = 'agentlex-group-inner'
@@ -126,7 +123,7 @@ export function mountAgentLexSidebarGroup(): () => void {
     if (placed) {
       // 折叠/展开时原生 React 会重建侧栏 DOM，注入元素可能被移走/丢失；
       // 元素不在 DOM 内则重新插入（并重新收纳入口行，恢复图标样式）。
-      if (root !== undefined && root.contains(newSession) && root.contains(group) && root.contains(items)) {
+      if (root !== undefined && root.contains(wrap) && root.contains(group) && root.contains(items)) {
         collect()
         return
       }
@@ -137,12 +134,19 @@ export function mountAgentLexSidebarGroup(): () => void {
     if (Date.now() - lastCollectMoveAt < 300) return
     root ??= sidebarRoot()
     if (root === undefined) return
-    const logoRow = root.querySelector<HTMLElement>('[class*="logoRow"]')
-    const anchor = logoRow?.nextElementSibling ?? root.firstElementChild
-    if (anchor === null || anchor === undefined) return
-    root.insertBefore(newSession, anchor)
-    newSession.after(group)
-    group.after(items)
+    if (wrap.firstChild === null) wrap.append(group, items)
+    // 折叠组作为宿主面板列表（插件 / 插件市场 / MediaHub…）的第一行：
+    // nav 是 flex column，天然排在「插件」之上；也不碰滚动区那个 4px/264px/6px
+    // 的 grid 列布局（直接插进去会被塞进 4px 那一列）。原生「新会话」按钮保持原样。
+    const panelList = root.querySelector<HTMLElement>('nav[class*="panelList"]')
+    if (panelList !== null) {
+      if (panelList.firstChild !== wrap) panelList.insertBefore(wrap, panelList.firstChild)
+    } else {
+      const logoRow = root.querySelector<HTMLElement>('[class*="logoRow"]')
+      const anchor = logoRow?.nextElementSibling ?? root.firstElementChild
+      if (anchor === null || anchor === undefined) return
+      root.insertBefore(wrap, anchor)
+    }
     placed = true
     lastCollectMoveAt = Date.now()
     collect()
@@ -171,8 +175,8 @@ export function mountAgentLexSidebarGroup(): () => void {
     window.clearInterval(settleTimer)
     waitObserver.disconnect()
     collectObserver.disconnect()
-    newSession.remove()
     group.remove()
     items.remove()
+    wrap.remove()
   }
 }

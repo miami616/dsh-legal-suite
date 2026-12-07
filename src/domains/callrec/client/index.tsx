@@ -13,6 +13,7 @@
 import type { Context as ClientContext } from '@deepseek-ai/cordis'
 import { CallRecPage } from './CallRecPage.tsx'
 import { CALLREC_CSS } from './callrec.css.ts'
+import { mountSidebarEntry } from '../../../shared/sidebar-entry-core.ts'
 
 export const name = 'dsh-legal-suite/callrec'
 
@@ -43,6 +44,19 @@ interface SlotService {
 /** 布局服务：切回对话用 `selectPanel(null)`。 */
 interface LayoutService {
   selectPanel(panelId: string | null): void
+}
+
+/** 注入行用的图标（字符串，DOM 注入不吃 React 组件）。 */
+const ENTRY_ICON = '<svg viewBox="0 0 16 16" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 8h1.2"/><path d="M5.4 5v6"/><path d="M8 3.2v9.6"/><path d="M10.6 5.4v5.2"/><path d="M13.5 8h-1.2"/></svg>'
+
+/** 面板是否正被选中：给注入行做高亮用。取不到就当作未选中。 */
+function panelInfoBridge(layout: LayoutService | undefined): { subscribe(l: () => void): () => void; isOpen(): boolean } | undefined {
+  const info = (layout as unknown as { panelInfo?: { subscribe?: (l: () => void) => () => void; getSnapshot?: () => { activePanelId?: string | null } } } | undefined)?.panelInfo
+  if (info === undefined || typeof info.subscribe !== 'function') return undefined
+  const isOpen = (): boolean => {
+    try { return info.getSnapshot?.()?.activePanelId === PANEL_KEY } catch { return false }
+  }
+  return { subscribe: (l) => info.subscribe!(l), isOpen }
 }
 
 /** 侧栏面板图标（16px 线性，与 MediaHub 等条目同一视觉语言）。 */
@@ -94,10 +108,6 @@ export function apply(ctx: ClientContext): void {
 
   // 老版宿主没有 slots.inject 时直接注册（此时声明已就绪）
   const registerPanel = (): (() => void) => slots.register({ name: 'main', key: PANEL_KEY }, CallRecPanel)
-  const registerEntry = (): (() => void) => slots.register(
-    { name: 'sidebar.panellist', id: PANEL_KEY, order: PANEL_ORDER, label: () => '我的录音' },
-    RecordIcon,
-  )
 
   const mount = (slot: string, register: () => () => void, label: string): void => {
     try {
@@ -120,5 +130,25 @@ export function apply(ctx: ClientContext): void {
   }
 
   mount('main', registerPanel, 'panel')
-  mount('sidebar.panellist', registerEntry, 'entry')
+
+  // 侧栏条目走注入行，由「法律事务」折叠组统一收纳（与诉讼/非诉/任务/技能工具并列），
+  // 组本身位于宿主面板列表上方，因此视觉上排在「插件」之上。
+  try {
+    const disposeEntry = mountSidebarEntry({
+      rowAttribute: 'data-agentlex-callrec-entry',
+      rowSelector: '[data-agentlex-callrec-entry]',
+      plugin: PANEL_KEY,
+      icon: ENTRY_ICON,
+      css: { entry: 'cr-entry', entryIcon: 'cr-entry-icon', entryLabel: 'cr-entry-label' },
+      label: () => '我的录音',
+      tooltip: () => '我的录音 · 通话 / 现场 / 会议',
+      onToggle: () => { try { layout?.selectPanel(PANEL_KEY) } catch { /* 宿主无 layout 时忽略 */ } },
+      position: 'after',
+      familySelectors: ['[data-agentlex-skills-entry]', '[data-agentlex-callrec-entry]'],
+      active: panelInfoBridge(layout),
+    })
+    ctx.effect(() => () => disposeEntry(), 'dsh-legal-suite/callrec: sidebar entry')
+  } catch (error) {
+    console.warn('[agentlex-callrec] 侧栏条目注入失败：', error)
+  }
 }

@@ -72,53 +72,22 @@ html[data-agentlex-theme] div[class*="frame"]:not([data-sidebar-collapsed]) [cla
   line-height: 1.2;
 }
 
-/* 原生 newSession 隐藏（仅展开态；折叠态恢复原生图标按钮） */
-html[data-agentlex-theme] div[class*="frame"]:not([data-sidebar-collapsed]) [class*="newSession"] {
-  display: none !important;
-}
-
-/* ═══ 折叠态：窄轨道下隐藏注入的菜单组（新建任务 / AgentLex / 子项），
+/* ═══ 折叠态：窄轨道下隐藏注入的菜单组（AgentLex / 子项），
    避免宽布局溢出错位；其余整形规则因 :not([data-sidebar-collapsed]) 门控
    自动失效，原生折叠布局完整接管 ═══ */
-html[data-agentlex-theme] div[class*="frame"][data-sidebar-collapsed] button[data-agentlex-new-session],
 html[data-agentlex-theme] div[class*="frame"][data-sidebar-collapsed] button[data-agentlex-group],
 html[data-agentlex-theme] div[class*="frame"][data-sidebar-collapsed] [data-agentlex-group-items],
 html[data-agentlex-theme] div[class*="frame"][data-sidebar-collapsed] button[data-agentlex-skills-entry] {
   display: none !important;
 }
 
-/* ═══ 新任务按钮（sidebar-group.ts 注入）：Codex dcu-menu 排版，无背景，与 AgentLex 并列 ═══ */
-html[data-agentlex-theme] button[data-agentlex-new-session] {
-  display: grid;
-  grid-template-columns: 18px minmax(0, 1fr);
-  align-items: center;
-  column-gap: 6px;
-  width: calc(100% - 12px);
-  min-height: 30px;
-  margin: 16px 6px 1px;
-  padding: 0 2px;
-  border: 0;
-  border-radius: 8px;
-  background: transparent;
-  color: var(--dsw-alias-label-primary);
-  font: inherit;
-  font-size: 15px;
-  font-weight: 600;
-  line-height: 20px;
-  cursor: pointer;
-  text-align: left;
-  transition: background-color 120ms ease, color 120ms ease;
-}
-html[data-agentlex-theme] button[data-agentlex-new-session]:hover {
-  background: var(--dsw-specific-sidebar-nav-item-hover);
-  color: var(--dsw-alias-label-primary);
-}
-/* 图标：20px 固定列内 16px 图标，贴左对齐垂直居中（codex .dcu-menu-icon） */
-html[data-agentlex-theme] button[data-agentlex-new-session] > svg {
-  width: 15px;
-  height: 15px;
-  justify-self: start;
-  opacity: 0.9;
+/* ═══ 折叠组的外层容器：宿主滚动区是 grid（4px 指示条 | 内容 | 6px 滚动条位），
+   注入的组头与子项必须显式跨满整行，否则会被塞进 4px 那一列 ═══ */
+[data-agentlex-nav-wrap] {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  width: 100%;
 }
 
 /* ═══ AgentLex 扩展折叠菜单（sidebar-group.ts 注入）：Codex dcu-menu 排版 ═══ */
@@ -193,7 +162,10 @@ html[data-agentlex-theme] [data-agentlex-group-items] > div {
     字号 14px 仅比大类 15px 小一档） ═══ */
 html[data-agentlex-theme] [data-agentlex-group-items] button[data-dsh-litigation-entry],
 html[data-agentlex-theme] [data-agentlex-group-items] button[data-dsh-nonlitigation-entry],
-html[data-agentlex-theme] [data-agentlex-group-items] button[data-dsh-task-entry] {
+html[data-agentlex-theme] [data-agentlex-group-items] button[data-dsh-task-entry],
+html[data-agentlex-theme] [data-agentlex-group-items] button[data-agentlex-skills-entry],
+html[data-agentlex-theme] [data-agentlex-group-items] button[data-agentlex-callrec-entry],
+html[data-agentlex-theme] [data-agentlex-group-items] button[data-dsh-moot-entry] {
   position: relative;
   display: grid;
   grid-template-columns: 18px minmax(0, 1fr);
@@ -229,7 +201,10 @@ html[data-agentlex-theme] [data-agentlex-group-items] > div > button + button {
 /* 图标：单色（无主题色块），20px 列内 15px 图标 */
 html[data-agentlex-theme] [data-agentlex-group-items] button[data-dsh-litigation-entry] > span:first-child,
 html[data-agentlex-theme] [data-agentlex-group-items] button[data-dsh-nonlitigation-entry] > span:first-child,
-html[data-agentlex-theme] [data-agentlex-group-items] button[data-dsh-task-entry] > span:first-child {
+html[data-agentlex-theme] [data-agentlex-group-items] button[data-dsh-task-entry] > span:first-child,
+html[data-agentlex-theme] [data-agentlex-group-items] button[data-agentlex-skills-entry] > span:first-child,
+html[data-agentlex-theme] [data-agentlex-group-items] button[data-agentlex-callrec-entry] > span:first-child,
+html[data-agentlex-theme] [data-agentlex-group-items] button[data-dsh-moot-entry] > span:first-child {
   display: inline-flex;
   align-items: center;
   justify-content: flex-start;

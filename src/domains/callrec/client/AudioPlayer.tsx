@@ -12,7 +12,7 @@ interface AudioPlayerProps {
 export function AudioPlayer({ src, duration, disabled = false }: AudioPlayerProps): React.ReactElement {
   const audioRef = React.useRef<HTMLAudioElement | null>(null)
   const [playing, setPlaying] = React.useState(false)
-  const [loading, setLoading] = React.useState(true)
+  const [loading, setLoading] = React.useState(false)
   const [current, setCurrent] = React.useState(0)
   const [actualDuration, setActualDuration] = React.useState(duration || 0)
   const [rate, setRate] = React.useState('1')
@@ -26,7 +26,9 @@ export function AudioPlayer({ src, duration, disabled = false }: AudioPlayerProp
     setActualDuration(duration || 0)
     setError('')
     setSlow(false)
-    setLoading(!disabled)
+    // 换片时不要预置成「正在加载」：媒体缓存命中时 loadedmetadata 可能不再触发，
+    // 一旦预置为 true 就再也没人清掉，界面会一直转圈。真正的等待由 waiting 事件表达。
+    setLoading(false)
   }, [src, duration, disabled])
 
   // 兜底：网络卷/大文件时 metadata 可能很久才到，不能一直转圈
@@ -66,6 +68,9 @@ export function AudioPlayer({ src, duration, disabled = false }: AudioPlayerProp
     setCurrent(audio.currentTime)
   }
 
+  // 只在「正在播放且等数据」时才算缓冲。暂停时 Chrome 也会派发 waiting，
+  // 若据此点亮指示器，就会变成打开即转圈、而且再也不灭。
+  const buffering = loading && playing
   const shownDuration = actualDuration > 0 ? actualDuration : (duration || 0)
   const progress = shownDuration > 0 ? Math.min(100, Math.max(0, current / shownDuration * 100)) : 0
   const rangeStyle = { '--cr-progress': `${progress}%` } as React.CSSProperties
@@ -89,6 +94,8 @@ export function AudioPlayer({ src, duration, disabled = false }: AudioPlayerProp
         onPause={() => setPlaying(false)}
         onEnded={() => setPlaying(false)}
         onWaiting={() => setLoading(true)}
+        onStalled={() => setLoading(true)}
+        onEmptied={() => setLoading(false)}
         onError={() => { if (!disabled) { setLoading(false); setSlow(false); setError('音频加载失败，文件可能已移动或格式不受支持。') } }}
       />
 
@@ -96,13 +103,13 @@ export function AudioPlayer({ src, duration, disabled = false }: AudioPlayerProp
         <button type="button" className="cr-icon-button cr-skip" onClick={() => seekBy(-15)} disabled={disabled} aria-label="后退 15 秒">
           <RotateCcw size={18} /><span>15</span>
         </button>
-        <button type="button" className="cr-play-button" onClick={() => void toggle()} disabled={disabled} aria-label={playing ? '暂停录音' : '播放录音'} aria-busy={loading || undefined}>
+        <button type="button" className="cr-play-button" onClick={() => void toggle()} disabled={disabled} aria-label={playing ? '暂停录音' : '播放录音'} aria-busy={buffering || undefined}>
           {playing ? <Pause size={21} fill="currentColor" /> : <Play size={21} fill="currentColor" />}
         </button>
         <button type="button" className="cr-icon-button cr-skip" onClick={() => seekBy(15)} disabled={disabled} aria-label="前进 15 秒">
           <RotateCw size={18} /><span>15</span>
         </button>
-        {loading && <LoaderCircle className="cr-spin cr-buffering" size={14} aria-label="缓冲中" />}
+        {buffering && <LoaderCircle className="cr-spin cr-buffering" size={14} aria-label="缓冲中" />}
         <div className="cr-player-times" aria-label={`已播放 ${formatDuration(current)}，共 ${formatDuration(shownDuration)}`}>
           <strong>{formatDuration(current)}</strong><span>/</span><span>{formatDuration(shownDuration)}</span>
         </div>

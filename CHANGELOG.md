@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.21 — 修复：升级后整个套件界面消失（callrec 客户端挂载抛错）
+
+- **事故**：0.3.19 把录音页改成原生面板时，在客户端读了 `ctx.layout`，但聚合入口的
+  `inject` 里没声明 `layout`。cordis 对未声明服务的取值会抛错，异常从 callrec 的
+  apply 冒到聚合层的 apply，**整个套件的客户端挂载中断**——诉讼 / 非诉 / 任务 /
+  技能工具 / 我的录音的侧栏条目全部消失（宿主侧其实正常挂载，所以插件列表里仍显示
+  active，看起来才奇怪）。
+- **修复**：
+  · 聚合客户端 `inject` 增加 `layout`，`dsh.client.inject` 增加
+    `@deepseek-ai/dsh-client-ui-layout`，声明与顺序都对上；
+  · callrec 一律用安全的 `ctx.get(...)` + try/catch 读服务，读不到就降级而不是抛错；
+  · **各域挂载加隔离**：单个域抛错只 `console.error` 打出来，不再连坐其它域。
+    这个隔离是防复发的关键——之前是一行 `applyA(ctx); applyB(ctx)` 直排。
+- 回归 `check:callrec` 31 项、`check:viaim-sync` 8 项全绿。
+
 ## 0.3.20 — 报告小节改为话题驱动，不再套固定模板
 
 - **问题**：0.3.18 的提示词里点名「覆盖沟通结论、关键事实、争议与风险、后续安排」，

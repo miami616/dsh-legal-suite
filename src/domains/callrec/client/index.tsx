@@ -62,12 +62,23 @@ export function apply(ctx: ClientContext): void {
   const disposeCss = injectCallRecCss()
   ctx.effect(() => () => disposeCss(), 'dsh-legal-suite/callrec: styles')
 
-  const slots = (ctx as unknown as { slots?: SlotService }).slots
+  const readService = <T,>(key: string): T | undefined => {
+    try {
+      const getter = (ctx as unknown as { get?: (name: string) => unknown }).get
+      if (typeof getter === 'function') return getter.call(ctx, key) as T | undefined
+      return (ctx as unknown as Record<string, unknown>)[key] as T | undefined
+    } catch {
+      // cordis 对「未在 inject 里声明」的服务取值会抛错，这里必须吞掉：
+      // 这个 apply 与其它域共用同一个 bundle，抛出去会把整个套件界面带崩。
+      return undefined
+    }
+  }
+  const slots = readService<SlotService>('slots')
   if (slots === undefined) {
     console.warn('[agentlex-callrec] 宿主没有 slots 服务，录音面板未注册')
     return
   }
-  const layout = (ctx as unknown as { layout?: LayoutService }).layout
+  const layout = readService<LayoutService>('layout')
 
   /** 关掉面板回到对话；布局服务不可用时静默降级。 */
   const closePanel = (): void => {

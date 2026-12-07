@@ -37,7 +37,7 @@ import { apply as applyCallRec } from '../domains/callrec/client/index.tsx'
 export const name = 'dsh-legal-suite'
 
 /** 全部客户端域所需注入的并集。设置服务两代同名，一律走运行时解析。 */
-export const inject = ['slots', 'locale', 'sessions', 'theme', 'inputTriggers', 'workspaces']
+export const inject = ['slots', 'locale', 'sessions', 'theme', 'inputTriggers', 'workspaces', 'layout']
 
 /**
  * 挂载全部客户端域。各域独立管理自己的挂载/卸载（fiber effect 与
@@ -45,15 +45,26 @@ export const inject = ['slots', 'locale', 'sessions', 'theme', 'inputTriggers', 
  * 皮肤最后应用全局样式。
  */
 export function apply(ctx: ClientContext): void {
-  applyLitigation(ctx)
-  applyNonlitigation(ctx)
-  applyTask(ctx)
-  applySkin(ctx)
-  applyWorkspaceSidebar(ctx)
-  applyFileDownload(ctx)
-  applySkillsTools(ctx)
-  applyMemo(ctx)
-  applyMootCourt(ctx)
-  applyRedact(ctx)
-  applyCallRec(ctx)
+  // 每个域单独隔离：任一域在挂载期抛错，都不能连带把其它域的界面一起带走
+  // （历史事故：callrec 访问未声明的 layout 服务抛错，整个套件侧栏全部消失）。
+  const domains: Array<[string, (c: ClientContext) => void]> = [
+    ['litigation', applyLitigation],
+    ['nonlitigation', applyNonlitigation],
+    ['task', applyTask],
+    ['skin', applySkin],
+    ['workspace-sidebar', applyWorkspaceSidebar],
+    ['file-download', applyFileDownload],
+    ['skills-tools', applySkillsTools],
+    ['memo', applyMemo],
+    ['moot-court', applyMootCourt],
+    ['redact', applyRedact],
+    ['callrec', applyCallRec],
+  ]
+  for (const [name, mount] of domains) {
+    try {
+      mount(ctx)
+    } catch (error) {
+      console.error(`[dsh-legal-suite] ${name} 客户端挂载失败：`, error)
+    }
+  }
 }

@@ -148,48 +148,6 @@ export function parseTodoList(raw: string): string[] {
     .filter((line) => line !== '' && line !== '[]'))]
 }
 
-/** 一眼就能看出是「凑结构」的空话；出现即视为机械填充。 */
-const FILLER_PHRASES = [
-  '进行了沟通', '交换了意见', '相关情况', '具体情况', '未再展开', '已对齐',
-  '双方进行了', '就相关', '进一步沟通', '保持沟通', '后续再议',
-]
-
-/**
- * 判断一份纪要是不是「太机械/太空」。
- *
- * 只做可判定的部分，不猜文风：
- *   · 逐字稿够长、纪要却极短 —— 明显漏了内容
- *   · 出现凑数空话 —— 模板填充
- *   · 短通话被硬拆成多节 —— 为结构造节
- * 逐字稿本身很短（不到 30 秒）时一律放行：短记本来就应该短。
- */
-export function assessReportQuality(
-  report: string,
-  transcript: string,
-  durationSec: number,
-): { ok: boolean; reasons: string[] } {
-  const text = String(report ?? '').trim()
-  const source = String(transcript ?? '').trim()
-  const reasons: string[] = []
-  if (text === '') return { ok: false, reasons: ['纪要为空白'] }
-
-  const filler = FILLER_PHRASES.filter((p) => text.includes(p))
-  if (filler.length > 0) reasons.push(`出现空话：${filler.join('、')}`)
-
-  // 信息密度：逐字稿 300 字以上，纪要不足 120 字，基本是漏内容
-  if (source.length >= 300 && text.length < 120) {
-    reasons.push(`纪要仅 ${text.length} 字，与逐字稿 ${source.length} 字不匹配`)
-  }
-
-  // 不足 30 秒的通话最多 1 节；硬拆多节就是为结构造节
-  const sections = (text.match(/^#{1,3}\s+/gm) ?? []).length
-  if (durationSec > 0 && durationSec < 30 && sections > 1) {
-    reasons.push(`${Math.round(durationSec)} 秒的通话被拆成 ${sections} 节`)
-  }
-
-  return { ok: reasons.length === 0, reasons }
-}
-
 /** 从模型输出里抠出 JSON（容忍 ```json 围栏与前后废话）。 */
 export function parseSummaryJson(raw: string): {
   summary?: string
@@ -436,9 +394,8 @@ function applyInner(ctx: Context, config: Config = {}): void {
 
     const summarize = async (
       transcript: string,
-      meta: { who: string; callType: string; startTime: string; durationSec?: number },
+      meta: { who: string; callType: string; startTime: string },
     ): Promise<{ summary?: string; todos?: string[]; model?: string; views?: CallSummaryViews }> => {
-      const durationSec = Number(meta.durationSec ?? 0) || 0
       if (llm === undefined) throw new Error('宿主的模型服务不可用（llm）')
       const sel = defaultModel?.currentSelection()
       if (sel === undefined) throw new Error('没有可用的默认模型')
@@ -447,47 +404,67 @@ function applyInner(ctx: Context, config: Config = {}): void {
       // 逐字稿若带 [mm:ss]，议题才能落到时间轴上；没有就当纯文本处理，不要编时间
       const hasClock = /\[\d{2}:\d{2}\]/.test(transcript)
       const system = [
-        '你是律师的通话/会议整理助手。用户给你一段逐字稿（语音识别，可能有错字）。',
-        '按「讯飞会议纪要」的写法整理：短标题 + 要点列表，不要写成大段散文。',
+        '你是执业律师的纪要撰写人：把一段通话/会议逐字稿写成能直接发给合伙人的内部备忘。',
+        '读者很忙，只想知道：发生了什么、意味着什么、下一步做什么。',
         '',
         '只输出 JSON，不要解释、不要代码围栏：',
         '{"overview":"一句话","report":"Markdown 报告","mind":"层级 Markdown","topics":[{"title":"","start":"mm:ss","end":"mm:ss","content":""}],"todos":["…"]}',
         '',
-        '写法要求（务必照做）：',
-        '1. overview：一句话说清这通电话/会议办了什么、结果如何，不超过 45 字；不要「本次通话中」这类开头。',
-        '2. report：详略跟着信息量走，绝不为凑结构造节。',
-        '   · 逐字稿很短（不到 30 秒、只有一句结论）的：不分节，直接写 2-4 行短记，把谁、什么事、结果说清即可。',
-        '   · 30 秒到 3 分钟：2-3 节；更长或议题多：3-5 节。',
-        '   · 小节标题取自这段沟通里的具体话题（「历城立案受阻」「二期款审批」），不要「沟通结论」「基本面」这类模板名。',
-        '   · 每条要点以「- 」开头，写具体事实：谁、做了什么、什么条件、什么数字或期限。',
-        '     禁止「双方进行了沟通」「就相关问题交换意见」这类空话；也不要把「已对齐」「未再展开」当成内容凑数。',
-        '   · 复杂的一节允许用缩进子项展开因果，例如：',
-        '     - **管辖分歧**：历下称房屋在历城，要求改去历城立案。',
-        '       - 合同写的是历下，属协议管辖，历下以房屋所在地推脱缺乏直接依据。',
-        '   · 对方的关键原话可以短引，用「」包住、不超过 12 字，用来体现真实态度。',
-        '   · 通话类要回答：这通电话因何打来、对方什么态度或条件、谈成了什么、卡在哪、我方下一步。',
-        '     会议类要回答：几个议题、各自结论、谁负责什么、还有什么没定。',
-        '   · 属于你的推断而非原话直述的结论，句末标「（判断）」，全文最多 2 处。',
-        '   · 不要复述逐字稿；不要写「未提及……」「需补充确认……」这类元陈述。',
-        '3. mind：与 report 同结构的层级标题，只用 # ## ### ####，不要列表符号。',
+        '【最重要的三条】',
+        'A. 详略跟着信息量走，绝不凑结构。不到 30 秒的通话不写小节，2-4 句短记即可；',
+        '   30 秒到 3 分钟写 2-3 节；更长或多议题写 3-5 节。宁少一节，不多空话。',
+        'B. 每条要点必须是「事实 + 它的意义」。只有事实没有意义，是流水账；',
+        '   只有意义没有事实，是空话。例：「- **历下拒收**：称房屋在历城，要求改去历城立案 ——',
+        '   合同约定历下，历下这一步缺乏依据。」',
+        'C. 小节标题取自这段沟通里真实存在的话题（「历城立案受阻」「二期款怎么付」），',
+        '   永远不要用「沟通结论」「关键事实」「基本情况」「后续安排」这类模板名。',
+        '',
+        '【怎么写】',
+        '1. overview：一句话说清谁为了什么、结果如何，不超过 45 字，不用「本次通话中」开头。',
+        '2. report：',
+        '   · 要点以「- 」开头，标签用「**两到六个字**：」引出，后面写具体的人、条件、数字、期限。',
+        '   · 需要讲因果、摆证据时，用两个空格缩进的子项展开（「  - 」），不要把所有话压进一行。',
+        '   · 对方的关键态度可以短引原话，用「」包住，不要超过 12 字。',
+        '   · 你的推断（不是原话直述）在句末标「（判断）」，全文最多 2 处，不要把事实也标上。',
+        '   · 通话要交代：为什么打这通电话、对方什么态度或条件、谈成了什么、卡在哪、我方下一步。',
+        '   · 会议要交代：几个议题、各自结论、谁负责、还有什么没定。',
+        '   · 数字、金额、日期、案号、人名照抄，不要换算、不要模糊成「数万元」「近期」。',
+        '3. mind：与 report 同内容的层级标题，只用 # ## ### ####，不要列表符号。',
         '   # 一句话主题 / ## 大议题 / ### 具体事项 / #### 关键事实（每条不超过 20 字）',
-        '4. topics：按推进顺序切 3-6 段；title 不超过 10 字；content 用「##### 小节名」加「- 要点」。',
+        '4. topics：按推进顺序切 2-6 段，title 不超过 10 字，content 用「##### 小节名」加「- 要点」。',
         hasClock
           ? '   逐字稿每行开头有 [mm:ss]，start/end 填该议题实际出现的起止时间，写成 "mm:ss"。'
           : '   逐字稿没有时间信息，topics 里不要写 start/end。',
-        '5. todos：只提取我方要做的事，一句一条、带时间或对象；没有就给 []。',
-        '6. 「（待核）」只用于人名/金额/期限确实听不清处，全文最多 2 处；正常信息不要标。',
-        '7. 不编造。给了「案源目录」且待办明显归属某案时，在该条末尾标「（关联：名称）」。',
+        '5. todos：只写我方要做的事，一句一条、带时间或对象；没有就给 []。',
         '',
-        'report 的写法示例（只示范详略与层次，不要照抄内容）：',
+        '【绝对不要】',
+        '· 空话：「双方进行了沟通」「就相关问题交换意见」「已对齐」「未再展开」「进一步保持沟通」。',
+        '· 复述逐字稿，或把一句话拆成两条要点。',
+        '· 元陈述：「未提及金额」「需补充确认」「建议进一步核实」——没说到的就不写。',
+        '· 免责声明、写作说明、对模型的自我评价。',
+        '· 编造。人名/金额/期限听不清才标「（待核）」，全文最多 2 处。',
+        '',
+        '【反面与正面示例】',
+        '差（凑结构、空话）：',
+        '## 保全状态',
+        '- **未保全**：对方核实后确认该案没有做保全。',
+        '- **对齐**：双方口头确认一致，未再展开细节。',
+        '好（同一件事，只写有信息量的）：',
+        '对方确认该案未做保全，我方不必再等保全结果，可直接排开庭准备。',
+        '',
+        '差（有事实没意义）：',
+        '- **法院**：历下法院要求去历城立案。',
+        '好（事实 + 意义 + 可执行）：',
         '## 历城立案受阻',
-        '- **现状**：历下法院称房屋在历城祝甸，要求改去历城立案。',
-        '- **依据**：合同约定历下管辖，属协议管辖。',
-        '  - 历下以房屋所在地推脱，缺乏直接法条支撑（判断）。',
+        '- **历下拒收**：称房屋在历城祝甸，要求改去历城立案。',
+        '  - 合同写的是历下，属协议管辖，历下以房屋所在地推脱缺乏直接依据（判断）。',
         '- **对方态度**：愿意配合换法院，但担心公司那边不好交代。',
         '## 下一步',
-        '- 先向历城提交，看窗口是否接收。',
-        '- 若历城以协议管辖退回，再请两地法院协调。',
+        '- 先向历城提交，看窗口是否接收；若以协议管辖退回，再请两地法院协调。',
+        '',
+        '动笔前先在内部把逐字稿里的事实列一遍（谁、什么事、什么条件、什么数字、卡在哪），',
+        '再合并成小节。合并后如果某条删掉也不损失信息，就删掉。',
+
       ].join('\n')
       const cat = await catalog()
       const user = [
@@ -497,41 +474,20 @@ function applyInner(ctx: Context, config: Config = {}): void {
         cat === '' ? '' : `\n案源目录：\n${cat}`,
         `\n逐字稿：\n${transcript}`,
       ].join('\n')
-      const runOnce = async (systemPrompt: string): Promise<string> => {
-        let out = ''
-        const stream = llm.stream({
-          provider,
-          model: modelId,
-          system: systemPrompt,
-          messages: [{ role: 'user', content: [{ type: 'text', text: user }] }],
-          // 报告 + 思维导图 + 分议题要点比原来的一份纪要长得多，给足预算
-          maxTokens: 3200,
-          temperature: 0.2,
-        })
-        for await (const chunk of stream) {
-          if (chunk.type === 'text-delta' && typeof chunk.text === 'string') out += chunk.text
-        }
-        return out
+      let out = ''
+      const stream = llm.stream({
+        provider,
+        model: modelId,
+        system,
+        messages: [{ role: 'user', content: [{ type: 'text', text: user }] }],
+        // 报告 + 思维导图 + 分议题要点比原来的一份纪要长得多，给足预算
+        maxTokens: 3200,
+        temperature: 0.3,
+      })
+      for await (const chunk of stream) {
+        if (chunk.type === 'text-delta' && typeof chunk.text === 'string') out += chunk.text
       }
-
-      const out = await runOnce(system)
-      const first = parseSummaryJson(out)
-      const report = first.views?.report ?? first.summary ?? ''
-      const verdict = assessReportQuality(report, transcript, durationSec)
-      if (verdict.ok) return { ...first, model: `${provider}/${modelId}` }
-
-      // 不合格：把问题原样告诉模型，再跑一次（只重跑一次，避免无限循环）
-      const retryHint = [
-        '',
-        '【上一次的输出不合格，请重写】',
-        `问题：${verdict.reasons.join('；')}`,
-        '要求：删掉所有凑数空话；短通话不要分节；每条要点必须是具体事实；',
-        '允许用缩进子项写清因果；对方原话可短引；你的推断标「（判断）」。',
-      ].join('\n')
-      const second = parseSummaryJson(await runOnce(system + retryHint))
-      const secondReport = second.views?.report ?? second.summary ?? ''
-      // 仍然不合格就用第二版（它至少被明确指出过问题），不阻塞流程
-      return { ...(secondReport === '' ? first : second), model: `${provider}/${modelId}` }
+      return { ...parseSummaryJson(out), model: `${provider}/${modelId}` }
     }
 
     /**

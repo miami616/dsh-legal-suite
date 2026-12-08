@@ -28,7 +28,7 @@ import { spawnSync } from 'node:child_process'
 import { createCallRecStore } from '../lib/domains/callrec/store/callrec-store.js'
 import { searchCallRecordings } from '../lib/domains/callrec/search.js'
 import { layoutMind, mindTextWidth, parseMind } from '../lib/domains/callrec/mind-layout.js'
-import { assessReportQuality, formatWhisperJson, parseSummaryJson, parseTodoList } from '../lib/domains/callrec/index.js'
+import { formatWhisperJson, parseSummaryJson, parseTodoList } from '../lib/domains/callrec/index.js'
 import { parseByteRange } from '../lib/domains/callrec/range.js'
 import { inferSource } from '../lib/domains/callrec/core.js'
 
@@ -187,37 +187,6 @@ test('待办提取：兼容数组/对象/围栏/换行兜底，去重且不编�
   assert.deepEqual(parseTodoList('- 整理会议纪要\n2. 催仲裁材料\n3、发快递'), ['整理会议纪要', '催仲裁材料', '发快递'])
   // 重复项只留一条
   assert.deepEqual(parseTodoList('["同一件事","同一件事"]'), ['同一件事'])
-})
-
-/* ---------------- 纪要机械度判定 ---------------- */
-
-test('纪要质量：空话、漏内容、短通话硬拆节要能识别，正常的不误伤', () => {
-  const longTranscript = '说话人1：'.repeat(60) // 约 300+ 字
-  // 正常：有具体事实、分节合理
-  const good = '## 历城立案受阻\n- **现状**：历下法院称房屋在历城祝甸，要求改去历城立案。\n- **依据**：合同约定历下管辖，属协议管辖，历下以房屋所在地推脱缺乏直接依据。\n- **对方态度**：愿意配合换法院，但担心公司那边不好交代。\n## 下一步\n- 先向历城提交，看窗口是否接收；若以协议管辖退回，再请两地法院协调。'
-  assert.equal(assessReportQuality(good, longTranscript, 132).ok, true, '具体事实不应被判机械')
-
-  // 空话填充
-  const filler = '## 沟通情况\n- 双方进行了沟通。\n- 就相关问题交换了意见。'
-  const v1 = assessReportQuality(filler, longTranscript, 132)
-  assert.equal(v1.ok, false)
-  assert.ok(v1.reasons.some((r) => r.includes('空话')), v1.reasons.join('/'))
-
-  // 漏内容：逐字稿很长、纪要极短
-  const thin = '## 通话\n- 确认了一下。'
-  assert.equal(assessReportQuality(thin, longTranscript, 132).ok, false)
-
-  // 短通话被拆成多节
-  const padded = '## A\n- x\n## B\n- y'
-  const v2 = assessReportQuality(padded, '短', 11)
-  assert.equal(v2.ok, false)
-  assert.ok(v2.reasons.some((r) => r.includes('拆成')), v2.reasons.join('/'))
-
-  // 短通话不拆节的短记：放行
-  assert.equal(assessReportQuality('对方确认没做保全，我方不再跟进。', '短', 11).ok, true)
-
-  // 空白
-  assert.equal(assessReportQuality('   ', longTranscript, 100).ok, false)
 })
 
 /* ---------------- 来源推断 ---------------- */

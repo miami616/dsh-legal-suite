@@ -30,7 +30,7 @@ export interface RouteDeps {
   /** 本地语音识别：wav 文件 → 文本 */
   transcribe: (file: string, language: string) => Promise<string>
   /** 本地模型提炼：逐字稿 → 纪要 + 待办 */
-  summarize: (transcript: string, meta: { who: string; callType: string; startTime: string }) => Promise<{ summary?: string; todos?: string[]; model?: string; views?: CallSummaryViews }>
+  summarize: (transcript: string, meta: { who: string; callType: string; startTime: string; durationSec?: number }) => Promise<{ summary?: string; todos?: string[]; model?: string; views?: CallSummaryViews }>
   /** 从已有纪要正文里提取「我方待办」（讯飞 todo_list 为空时兜底） */
   extractTodos?: (text: string, meta: { who: string; callType: string; startTime: string }) => Promise<{ todos: string[]; model?: string }>
   /** 任务中心内部调用 */
@@ -503,7 +503,7 @@ export function makeRoutes(ctx: Context, deps: RouteDeps): () => void {
     {
       try {
         const who = rec.contact ?? rec.fullNumber ?? rec.callerNo ?? ''
-        const got = await deps.summarize(detail.transcript ?? '', { who, callType: rec.callType, startTime: rec.startTime })
+        const got = await deps.summarize(detail.transcript ?? '', { who, callType: rec.callType, startTime: rec.startTime, durationSec: rec.duration })
         // 本地模型与讯飞给同一套多视图：报告 / 思维导图 / 实时摘要 / 一句话。
         // summary 仍取报告正文，保证搜索、导出、列表这些老路径照常可用。
         const views = got.views

@@ -385,6 +385,14 @@ export const CALLREC_CSS = `
 [data-agentlex-callrec-root] .cr-markdown table { border-collapse: collapse; margin: .6em 0; width: 100%; }
 [data-agentlex-callrec-root] .cr-markdown th,
 [data-agentlex-callrec-root] .cr-markdown td { border: 1px solid var(--cr-border); padding: 6px 10px; text-align: left; }
+/* 逐字稿原文 / 译文切换 */
+[data-agentlex-callrec-root] .cr-transcript-lang { display: inline-flex; gap: 2px; padding: 2px; border: 1px solid var(--cr-border); border-radius: 8px; background: var(--cr-surface-2); }
+[data-agentlex-callrec-root] .cr-transcript-lang button { min-height: 26px; padding: 0 10px; border: 0; border-radius: 6px; background: transparent; color: var(--cr-text-2); font-size: 12px; }
+[data-agentlex-callrec-root] .cr-transcript-lang button.is-active { background: var(--cr-surface); color: var(--cr-accent); font-weight: 600; box-shadow: 0 1px 2px rgb(15 23 42 / .08); }
+@media (max-width: 760px) {
+  [data-agentlex-callrec-root] .cr-transcript-lang button { min-height: 40px; padding: 0 14px; }
+}
+
 /* 讯飞多视图切换：报告 / 思维导图 / 实时摘要 */
 [data-agentlex-callrec-root] .cr-view-switch { display: inline-flex; gap: 3px; margin: 0 0 14px; padding: 3px; border: 1px solid var(--cr-border); border-radius: 10px; background: var(--cr-surface-2); }
 [data-agentlex-callrec-root] .cr-view-switch button { min-height: 30px; padding: 0 14px; border: 0; border-radius: 7px; background: transparent; color: var(--cr-text-2); font-size: 12px; transition: background .18s ease, color .18s ease; }

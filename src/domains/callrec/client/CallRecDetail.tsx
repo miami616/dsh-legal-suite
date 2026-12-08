@@ -55,6 +55,7 @@ export function CallRecDetail(props: CallRecDetailProps): React.ReactElement {
   } = props
   const [, setClockTick] = React.useState(0)
   const [summaryView, setSummaryView] = React.useState<'report' | 'mind' | 'realtime'>('report')
+  const [transcriptLang, setTranscriptLang] = React.useState<'source' | 'target'>('source')
   const fresh = current !== undefined && detail.id === current.id
   const asrRunning = current?.asr === 'running' || (fresh && detail.asrStatus === 'running')
   const sumRunning = fresh && detail.sumStatus === 'running'
@@ -92,6 +93,8 @@ export function CallRecDetail(props: CallRecDetailProps): React.ReactElement {
   if ((views?.mind ?? '') !== '') viewOptions.push({ key: 'mind', label: '思维导图' })
   if ((views?.realtime ?? []).length > 0) viewOptions.push({ key: 'realtime', label: '实时摘要' })
   const activeView = viewOptions.find((v) => v.key === summaryView)?.key ?? viewOptions[0]?.key
+  const translation = (views?.translation ?? '').trim()
+  const shownTranscript = transcriptLang === 'target' && translation !== '' ? translation : transcript
   const activeViewText = activeView === 'realtime'
     ? (views?.realtime ?? []).map((t) => `${t.title === '' ? '' : t.title + '\n'}${t.content}`).join('\n\n')
     : activeView === 'mind' ? (views?.mind ?? '') : activeView === 'report' ? (views?.report ?? '') : ''
@@ -236,13 +239,19 @@ export function CallRecDetail(props: CallRecDetailProps): React.ReactElement {
               <div className="cr-content-toolbar">
                 <div><h3>完整逐字稿</h3><p>{detail.asrSource !== undefined && detail.asrSource !== '' ? detail.asrSource : transcript !== '' ? `${transcript.length} 字` : '保留原始沟通内容'}</p></div>
                 <div className="cr-content-actions">
-                  {transcript !== '' && <button type="button" className="cr-button is-quiet" onClick={() => onCopy(transcript, '逐字稿')}><Copy size={15} />复制</button>}
+                  {translation !== '' && (
+                    <span className="cr-transcript-lang" role="group" aria-label="逐字稿语言">
+                      <button type="button" className={transcriptLang === 'source' ? 'is-active' : ''} aria-pressed={transcriptLang === 'source'} onClick={() => setTranscriptLang('source')}>原文</button>
+                      <button type="button" className={transcriptLang === 'target' ? 'is-active' : ''} aria-pressed={transcriptLang === 'target'} onClick={() => setTranscriptLang('target')}>译文</button>
+                    </span>
+                  )}
+                  {(transcript !== '' || translation !== '') && <button type="button" className="cr-button is-quiet" onClick={() => onCopy(shownTranscript, transcriptLang === 'target' ? '译文' : '逐字稿')}><Copy size={15} />复制</button>}
                   <button type="button" className="cr-button" disabled={asrRunning || current.missing === true} onClick={() => onTranscribe(current.id)}><HardDrive size={15} />{asrRunning ? '本地转写中' : transcript === '' ? '本地转写' : '重新转写'}</button>
                   {status?.cloudApiEnabled === true && <button type="button" className="cr-button" disabled={busy === 'cloudapi' || asrRunning || current.missing === true} onClick={() => onCloudAsr(current.id)}><Cloud size={15} />{busy === 'cloudapi' ? '云端转写中' : '云端转写'}</button>}
                 </div>
               </div>
-              {asrRunning && transcript === '' ? <ProcessingState type="transcript" elapsed={elapsed} /> : transcript !== '' ? (
-                <article className="cr-document cr-transcript-document">{transcript}</article>
+              {asrRunning && transcript === '' ? <ProcessingState type="transcript" elapsed={elapsed} /> : shownTranscript !== '' ? (
+                <article className="cr-document cr-transcript-document">{shownTranscript}</article>
               ) : (
                 <div className="cr-content-empty"><FileText size={28} /><h3>还没有逐字稿</h3><p>本地转写不会上传音频；如已配置云端识别，也可选择云端转写。</p><button type="button" className="cr-button is-primary" disabled={current.missing === true} onClick={() => onTranscribe(current.id)}><HardDrive size={15} />开始本地转写</button></div>
               )}

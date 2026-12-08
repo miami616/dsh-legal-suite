@@ -37,7 +37,8 @@ function makeMp3(path, freq) {
 // 通话与现场用不同频率 → 不同字节 → 不同内容哈希，避免被内容级去重判成同一条
 const audioPath = join(root, 'call.mp3')
 const audioPathLive = join(root, 'live.mp3')
-const hasAudio = makeMp3(audioPath, 440) && makeMp3(audioPathLive, 880)
+const audioPathInterp = join(root, 'interp.mp3')
+const hasAudio = makeMp3(audioPath, 440) && makeMp3(audioPathLive, 880) && makeMp3(audioPathInterp, 660)
 
 /** 假 CLI：按 argv 响应 record list / record detail / auth status。 */
 function makeFakeCli(dir, options) {
@@ -57,7 +58,9 @@ if (cmd === 'record list') {
   if (tag !== '') out({ ok: true, data: { batch: 0, page_tag: '', total: 0, data: [] } })
   const rows = type === 'live'
     ? [{ record_id: 'live0001abcdef', title: '现场录音/访谈:第一段', record_time: Date.parse('2026-04-02T15:48:00+08:00'), duration: 2000, file_size: 1234 }]
-    : [{ record_id: 'call0001abcdef', title: '18678808161', record_time: Date.parse('2026-04-13T16:35:00+08:00'), duration: 2000, file_size: 1234 }]
+    : type === 'interpret'
+      ? [{ record_id: 'interp0001abcdef', title: '同传记录', record_time: Date.parse('2026-04-20T10:00:00+08:00'), duration: 2000, file_size: 1234 }]
+      : [{ record_id: 'call0001abcdef', title: '18678808161', record_time: Date.parse('2026-04-13T16:35:00+08:00'), duration: 2000, file_size: 1234 }]
   out({ ok: true, data: { batch: rows.length, page_tag: '', total: rows.length, data: rows } })
 }
 if (cmd === 'record detail') {
@@ -67,12 +70,12 @@ if (cmd === 'record detail') {
   }
   out({ ok: true, data: {
     record_id: rid, title: 'x', duration: 2000,
-    url: (() => { const base = ${JSON.stringify(options.audioUrl ?? '')}; return base === '' ? '' : base.replace(/\\/$/, '') + '/' + (rid.startsWith('live') ? 'live' : 'call') + '.mp3' })(),
+    url: (() => { const base = ${JSON.stringify(options.audioUrl ?? '')}; return base === '' ? '' : base.replace(/\\/$/, '') + '/' + (rid.startsWith('live') ? 'live' : rid.startsWith('interp') ? 'interp' : 'call') + '.mp3' })(),
     url_expire_time: Date.now() + 3600000,
     // 讯飞云端已转好的逐字稿：本地不该再跑 ASR
     text_section_list: [
-      { content: '喂，你好。', role_id: 'r1', role_name: '', start_time: 0 },
-      { content: '我是李秘。', role_id: 'r2', role_name: '', start_time: 1500 },
+      { content: '喂，你好。', role_id: 'r1', role_name: '', start_time: 0, translation: 'Hello.' },
+      { content: '我是李秘。', role_id: 'r2', role_name: '', start_time: 1500, translation: 'This is Li Mi.' },
       { content: '说正事。', role_id: 'r1', role_name: '', start_time: 3000 },
     ],
     summary: '', st: '### 核心概要\\n这是讯飞整理好的报告正文', mind: '# 思维导图纪要', overview: '一通测试通话', todo_list: [],
@@ -100,7 +103,8 @@ function serveAudio() {
     const server = http.createServer((req, res) => {
       // 故意让 HEAD 403，复刻 OSS 预签名直链的行为
       if (req.method === 'HEAD') { res.writeHead(403); res.end(); return }
-      const file = (req.url ?? '').includes('live') ? audioPathLive : audioPath
+      const url = req.url ?? ''
+      const file = url.includes('live') ? audioPathLive : url.includes('interp') ? audioPathInterp : audioPath
       res.writeHead(200, { 'content-type': 'audio/mpeg' })
       res.end(readFileSync(file))
     })
@@ -129,7 +133,7 @@ test('命名：时间前缀 + 非法字符清洗 + 扩展名', () => {
   assert.ok(viaimTempName({ ...rec, title: '' }, 'https://x/y.mp3').includes('录音'))
 })
 
-test('类型映射：call→通话，live→会议，media→其它', () => {
+test('类型映射：call→通话，live/interpret→会议，media→其它', () => {
   const base = { recordId: 'r', title: '', recordTime: 0, durationMs: 0, fileSize: 0 }
   assert.equal(kindFromViaim({ ...base, kind: 'call' }), 'call')
   assert.equal(kindFromViaim({ ...base, kind: 'live' }), 'meeting')
@@ -194,10 +198,10 @@ test('端到端：下载→入库→索引字段→台账→二次跳过', { ski
     const r1 = await syncViaim(store, deps, { cliPath: cli })
     assert.equal(r1.ok, true, r1.error)
     assert.equal(r1.failed, 0, JSON.stringify(r1.items))
-    assert.equal(r1.ingested, 2, `应入库 2 条（通话 + 现场），实际 ${r1.ingested}`)
+    assert.equal(r1.ingested, 3, `应入库 3 条（通话 + 现场 + 同传），实际 ${r1.ingested}`)
 
     const recs = store.list()
-    assert.equal(recs.length, 2)
+    assert.equal(recs.length, 3)
 
     const call = recs.find((x) => x.id === 'viaim:call0001abcdef')
     const live = recs.find((x) => x.id === 'viaim:live0001abcdef')
@@ -230,6 +234,11 @@ test('端到端：下载→入库→索引字段→台账→二次跳过', { ski
     assert.ok((det.summary ?? '').includes('讯飞整理好的报告正文'), `纪要应取自 st 报告，实际: ${det.summary}`)
     assert.equal(call.hasSummary, true, '索引要标已有纪要，阻断本地重复提炼')
 
+    // 同声传译：逐段译文要落成「译文」视图，且与原文同序
+    assert.ok((det.views?.translation ?? '').includes('Hello.'), `译文应落库：${det.views?.translation}`)
+    assert.ok((det.views?.translation ?? '').includes('This is Li Mi.'))
+    assert.equal((det.views?.translation ?? '').split('\n').length, 2, '只有带 translation 的段落才进译文')
+
     // 多视图分别保存：报告 / 思维导图 / 实时摘要（带议题与时间）
     const views = det.views
     assert.ok(views, '应保存讯飞多视图')
@@ -246,14 +255,14 @@ test('端到端：下载→入库→索引字段→台账→二次跳过', { ski
     assert.ok(st.processed.call0001abcdef, '处理过的 record_id 必须进台账')
     assert.ok(st.processed.live0001abcdef)
     assert.equal(st.runs.length, 1)
-    assert.equal(st.watermark, '2026-04-13 16:35:00')
+    assert.equal(st.watermark, '2026-04-20 10:00:00', '水位取本次见到的最新时间（这里同传最晚）')
 
     // 二次运行：全部跳过，不重复下载
     const r2 = await syncViaim(store, deps, { cliPath: cli })
     assert.equal(r2.ok, true)
     assert.equal(r2.ingested, 0, '第二次不该再入库')
-    assert.equal(r2.skipped, 2)
-    assert.equal(store.list().length, 2, '索引条数不能变多变少')
+    assert.equal(r2.skipped, 3)
+    assert.equal(store.list().length, 3, '索引条数不能变多变少')
   } finally {
     server.close()
   }

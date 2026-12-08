@@ -33,7 +33,7 @@ const run = promisify(execFile)
 export const VIAIM_SYNC_FILE = 'viaim-sync.json'
 
 /** CLI 能拉的三类录音；listen（倾听）默认不要。 */
-export type ViaimKind = 'call' | 'live' | 'media'
+export type ViaimKind = 'call' | 'live' | 'media' | 'interpret'
 
 export interface ViaimRecord {
   recordId: string
@@ -212,6 +212,8 @@ export interface ViaimDetail {
   overview?: string
   /** 实时摘要等额外版本（muti_summary_list → version-detail，按议题分段带时间） */
   realtime?: ViaimRealtimeTopic[]
+  /** 同声传译的译文逐字稿（与原文同序、同时间轴） */
+  translation?: string
   /** 待办 */
   todos?: string[]
   error?: string
@@ -251,6 +253,7 @@ export async function getViaimDetail(cli: string, recordId: string): Promise<Via
   const multiSpeaker = distinctRoles.size > 1
   const roleNo = new Map<string, number>()
   const lines: string[] = []
+  const translated: string[] = []
   for (const sec of sections) {
     const content = String(sec.content ?? '').trim()
     if (content === '') continue
@@ -262,6 +265,9 @@ export async function getViaimDetail(cli: string, recordId: string): Promise<Via
     }
     const stamp = clockOf(Number(sec.start_time ?? 0))
     lines.push([who, stamp, content].filter((x) => x !== '').join('  '))
+    // 同声传译：每段自带 translation（原文在 content、译文在 translation）
+    const trans = String(sec.translation ?? '').trim()
+    if (trans !== '') translated.push([who, stamp, trans].filter((x) => x !== '').join('  '))
   }
 
   const todos = Array.isArray(d.todo_list)
@@ -286,6 +292,7 @@ export async function getViaimDetail(cli: string, recordId: string): Promise<Via
     summary: String(d.summary ?? '').trim() || undefined,
     overview: String(d.overview ?? '').trim() || undefined,
     realtime,
+    translation: translated.length > 0 ? translated.join('\n') : undefined,
     todos: todos.length > 0 ? todos : undefined,
     error: url === '' ? '该条暂无音频链接（可能仍在转写或只有文本）' : undefined,
   }
@@ -397,6 +404,8 @@ export function kindFromViaim(record: ViaimRecord): 'call' | 'meeting' | 'other'
   if (record.kind === 'call') return 'call'
   // 现场录音 / 会议录音都归 meeting：本地库用「未知方向 + 未知号码」表示没有对方号码的录音
   if (record.kind === 'live') return 'meeting'
+  // 同声传译是会议/现场性质，归 meeting；不要冒充通话
+  if (record.kind === 'interpret') return 'meeting'
   return 'other'
 }
 
@@ -441,8 +450,10 @@ export function saveViaimDetail(store: CallRecStore, id: string, detail: ViaimDe
     mind: (detail.mind ?? '').trim() !== '' ? detail.mind : prevViews.mind,
     realtime: detail.realtime !== undefined && detail.realtime.length > 0 ? detail.realtime : prevViews.realtime,
     overview: (detail.overview ?? '').trim() !== '' ? detail.overview : prevViews.overview,
+    translation: (detail.translation ?? '').trim() !== '' ? detail.translation : prevViews.translation,
   }
-  const hasViews = views.report !== undefined || views.mind !== undefined || views.realtime !== undefined || views.overview !== undefined
+  const hasViews = views.report !== undefined || views.mind !== undefined
+    || views.realtime !== undefined || views.overview !== undefined || views.translation !== undefined
   store.saveDetail({
     ...before,
     id,
@@ -509,7 +520,8 @@ export async function syncViaim(
     }
   }
 
-  const kinds = options.kinds ?? (['call', 'live'] as ViaimKind[])
+  // 同声传译（interpret）也是一等录音：带实时翻译译文，一并同步
+  const kinds = options.kinds ?? (['call', 'live', 'interpret'] as ViaimKind[])
   const limit = Math.max(0, options.limit ?? 30)
   const state = loadViaimSyncState(store.dataDir)
   const watermarkMs = state.watermark === null ? 0 : Date.parse(state.watermark)
@@ -608,7 +620,7 @@ export async function syncViaim(
         source: 'viaim',
         title: rec.title === '' ? undefined : rec.title,
         // 现场/音视频要落到文件名上，别都叫「会议」
-        label: rec.kind === 'live' ? '现场' : rec.kind === 'media' ? '音视频' : undefined,
+        label: rec.kind === 'live' ? '现场' : rec.kind === 'media' ? '音视频' : rec.kind === 'interpret' ? '同传' : undefined,
       })
       if (ingested.ok !== true) {
         report.failed += 1

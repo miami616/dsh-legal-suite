@@ -88,6 +88,8 @@ export interface CallSummaryViews {
   mind?: string
   /** 实时摘要（按议题分段，可带时间） */
   realtime?: CallTopic[]
+  /** 同声传译译文逐字稿（与原文同时间轴） */
+  translation?: string
   /** 一句话摘要 */
   overview?: string
 }
